@@ -56,6 +56,7 @@ workspace = true
 
 [dependencies]
 accesskit = { workspace = true }
+mozangle = { workspace = true, optional = true }
 app_units = { workspace = true }
 arrayvec = { workspace = true }
 atomic_refcell = { workspace = true }
@@ -167,4 +168,3 @@ xml5ever = { workspace = true }
 xpath = { workspace = true }
 
 [target.'cfg(not(target_os = "ios"))'.dependencies]
-mozangle = { workspace = true, optional = true }
