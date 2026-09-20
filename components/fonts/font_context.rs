@@ -663,6 +663,7 @@ impl FontContext {
         let Some(skrifa_font) = self.skrifa_font_cache().get(&identifier, || {
             SkrifaFont::new(Blob::Shared(Arc::new(font_data.clone())), 0)
         }) else {
+            debug!("Web font identifier={identifier:?} was rejected");
             return false;
         };
 
@@ -1423,13 +1424,20 @@ impl RemoteWebFontDownloader {
             return;
         }
 
+        let request_mode = if url.scheme() == "file" &&
+            document_context.document_url.scheme() == "file"
+        {
+            RequestMode::NoCors
+        } else {
+            RequestMode::CorsMode
+        };
         let request = RequestBuilder::new(
             webview_id,
             UrlWithBlobClaim::from_url_without_having_claimed_blob(url.clone().into()),
             Referrer::ReferrerUrl(document_context.document_url.clone()),
         )
         .destination(Destination::Font)
-        .mode(RequestMode::CorsMode)
+        .mode(request_mode)
         .credentials_mode(CredentialsMode::CredentialsSameOrigin)
         .service_workers_mode(ServiceWorkersMode::All)
         .policy_container(document_context.policy_container.clone())
