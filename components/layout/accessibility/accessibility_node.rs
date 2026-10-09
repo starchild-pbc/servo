@@ -510,12 +510,6 @@ impl AccessibilityNode {
 
         update.counters.nodes_updated_bounds += 1;
 
-        // Border box without transforms. Bounds are in CSS pixels, relative to the document origin;
-        // scroll containers set translations on their child nodes, and the embedder's graft node
-        // carries the transform that composes them into AccessKit's coordinate space (see the
-        // "Coordinates" section of
-        // <https://docs.rs/accesskit/latest/accesskit/struct.Node.html>).
-        // TODO(#47166): This doesn't take any CSS transforms into account.
         let bounds = process_box_area_request(
             context.layout_thread,
             context.stacking_context_tree,
