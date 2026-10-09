@@ -171,6 +171,9 @@ impl AccessibilityTree {
         self.update_focused_node(context.focused_element, &mut update);
 
         self.handle_pending_scroll_updates(&mut update);
+        if let Some(root) = self.root_node.clone() {
+            AccessibilityNode::update_relations_and_bounds(root, &mut update);
+        }
 
         update.finalize(
             self,

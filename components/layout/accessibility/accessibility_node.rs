@@ -70,6 +70,10 @@ pub(super) struct AccessibilityNode {
     scroll_offset: Option<LayoutVector2D>,
     /// Any dirty state for the current update.
     dirty_state: DirtyState,
+    explicit_label: Option<String>,
+    labelled_by: Vec<String>,
+    dom_id: Option<String>,
+    viewport_bounds: Option<accesskit::Rect>,
 }
 
 impl AccessibilityNode {
@@ -86,6 +90,10 @@ impl AccessibilityNode {
             opaque_node: None,
             scroll_offset: None,
             dirty_state: DirtyState::empty(),
+            explicit_label: None,
+            labelled_by: Vec::new(),
+            dom_id: None,
+            viewport_bounds: None,
         }
     }
 
@@ -157,7 +165,6 @@ impl AccessibilityNode {
             self.set_scroll_offset(scroll_offset, update);
         }
 
-        local_damage.insert(self.update_node_local(local_damage, update));
 
         if self.dirty_state.updated() {
             update.add(self);
@@ -178,8 +185,86 @@ impl AccessibilityNode {
         }
         for node in self.ancestors() {
             let mut node = node.borrow_mut();
-            node.update_node_local(LocalAccessibilityDamage::SubtreeChanged, update);
             node.dirty_state -= DirtyState::DescendantHasDamage;
+            if node.dirty_state.updated() {
+                update.add(&mut node);
+            }
+        }
+    }
+
+    pub(super) fn update_relations_and_bounds(root: ArcRefCell<Self>, update: &mut AccessibilityUpdate) {
+        let mut nodes = vec![root];
+        let mut index = 0;
+        while index < nodes.len() {
+            let children = nodes[index].borrow().child_nodes.clone();
+            nodes.extend(children);
+            index += 1;
+        }
+        let mut ids = FxHashMap::default();
+        for node in &nodes {
+            let node = node.borrow();
+            if let Some(id) = &node.dom_id {
+                ids.entry(id.clone()).or_insert(node.id);
+            }
+        }
+        let referenced: FxHashSet<_> = nodes
+            .iter()
+            .flat_map(|node| {
+                node.borrow()
+                    .labelled_by
+                    .iter()
+                    .filter_map(|id| ids.get(id).copied())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        for node in nodes {
+            let mut node = node.borrow_mut();
+            update.counters.nodes_updated_from_tree += 1;
+            let labelled_by: Vec<_> = node
+                .labelled_by
+                .iter()
+                .filter_map(|id| ids.get(id).copied())
+                .filter(|id| *id != node.id)
+                .collect();
+            if node.accesskit_node.labelled_by() != labelled_by {
+                node.accesskit_node.set_labelled_by(labelled_by.clone());
+                node.dirty_state |= DirtyState::Updated;
+            }
+            let label = if labelled_by.is_empty() {
+                node.explicit_label.clone().or_else(|| {
+                    (NAME_FROM_CONTENTS_ROLES.contains(&node.role())
+                        || referenced.contains(&node.id))
+                    .then(|| node.text_from_descendants())
+                })
+            } else {
+                None
+            };
+            match label {
+                Some(label) => {
+                    node.set_label(&label);
+                },
+                None => {
+                    node.clear_label();
+                },
+            }
+            let mut transform = node
+                .accesskit_node
+                .transform()
+                .copied()
+                .unwrap_or(Affine::IDENTITY);
+            for ancestor in node.ancestors() {
+                transform = ancestor
+                    .borrow()
+                    .accesskit_node
+                    .transform()
+                    .copied()
+                    .unwrap_or(Affine::IDENTITY)
+                    * transform;
+            }
+            match node.viewport_bounds {
+                Some(bounds) => node.set_bounds(transform.inverse().transform_rect_bbox(bounds)),
+                None => node.clear_bounds(),
+            }
             if node.dirty_state.updated() {
                 update.add(&mut node);
             }
@@ -319,6 +404,48 @@ impl AccessibilityNode {
     ) -> LocalAccessibilityDamage {
         let mut local_damage = LocalAccessibilityDamage::empty();
         local_damage.insert(self.set_role(role_from_dom_node(dom_node)));
+        if let Some(element) = dom_node.as_element() {
+            self.dom_id = element
+                .attribute_as_str(&ns!(), &local_name!("id"))
+                .map(str::to_owned);
+            self.explicit_label = element
+                .attribute_as_str(&ns!(), &local_name!("aria-label"))
+                .filter(|label| !label.trim().is_empty())
+                .map(str::to_owned);
+            self.labelled_by = element
+                .attribute_as_str(&ns!(), &local_name!("aria-labelledby"))
+                .unwrap_or("")
+                .split_ascii_whitespace()
+                .map(str::to_owned)
+                .collect();
+            let mut native = self.accesskit_node.clone();
+            if element.attribute_as_str(&ns!(), &local_name!("aria-disabled")) == Some("true")
+                || element
+                    .attribute(&ns!(), &local_name!("disabled"))
+                    .is_some()
+            {
+                native.set_disabled();
+            } else {
+                native.clear_disabled();
+            }
+            match element.attribute_as_str(&ns!(), &local_name!("aria-selected")) {
+                Some("true") => native.set_selected(true),
+                Some("false") => native.set_selected(false),
+                _ => native.clear_selected(),
+            }
+            match element
+                .attribute_as_str(&ns!(), &local_name!("aria-valuetext"))
+                .or_else(|| element.attribute_as_str(&ns!(), &local_name!("aria-valuenow")))
+            {
+                Some(value) => native.set_value(value),
+                None => native.clear_value(),
+            }
+            if self.accesskit_node != native {
+                self.accesskit_node = native;
+                self.dirty_state |= DirtyState::Updated;
+            }
+        }
+
 
         local_damage
     }
@@ -335,7 +462,7 @@ impl AccessibilityNode {
         let mut local_damage = LocalAccessibilityDamage::empty();
 
         // Don't update bounds on nodes in hidden subtrees.
-        if hidden || !layout_damage.intersects(AccessibilityDamage::Layout) {
+        if hidden || !layout_damage.intersects(AccessibilityDamage::Layout | AccessibilityDamage::Node) {
             return local_damage;
         }
 
@@ -344,7 +471,18 @@ impl AccessibilityNode {
         {
             let data = dom_element.element_data();
             let style = data.styles.primary();
-            if style.get_display().is_none() {
+            let clips = style.get_box().overflow_x != style::values::computed::Overflow::Visible
+                || style.get_box().overflow_y != style::values::computed::Overflow::Visible;
+            if clips != self.accesskit_node.clips_children() {
+                if clips { self.accesskit_node.set_clips_children(); } else { self.accesskit_node.clear_clips_children(); }
+                self.dirty_state |= DirtyState::Updated;
+            }
+            if style.get_display().is_none() || style.get_effects().opacity == 0.0
+                || dom_element.attribute_as_str(&ns!(), &local_name!("aria-hidden")) == Some("true")
+                || dom_element.attribute(&ns!(), &local_name!("hidden")).is_some()
+                || dom_element.attribute(&ns!(), &local_name!("inert")).is_some()
+            {
+                self.viewport_bounds = None;
                 self.clear_bounds();
                 local_damage.insert(self.set_hidden());
             } else {
@@ -383,7 +521,7 @@ impl AccessibilityNode {
             context.stacking_context_tree,
             *dom_node,
             BoxAreaType::Border,
-            BoxAreaInclusion::Inlines,
+            BoxAreaInclusion::Inlines | BoxAreaInclusion::Transforms,
         )
         .map(au_rect_to_accesskit_rect);
 
@@ -399,46 +537,11 @@ impl AccessibilityNode {
         // TODO(#47163): A `display: contents` element generates no box either. Other
         // engines (Blink, WebKit, Gecko) compute its bounds as the union of the bounding boxes of
         // its rendered descendants.
-        match bounds {
-            Some(bounds) => self.set_bounds(bounds),
-            None => self.clear_bounds(),
-        }
+        self.viewport_bounds = bounds;
         local_damage
     }
 
-    /// Update this node's properties based on changes already made to the accessibility tree.
-    /// For example, if there were nodes added or removed in its subtree, its computed text may have
-    /// changed, so that will be recomputed here.
-    /// If any changes are made, add this node to the given [`AccessibilityUpdate`].
-    fn update_node_local(
-        &mut self,
-        local_damage: LocalAccessibilityDamage,
-        update: &mut AccessibilityUpdate,
-    ) -> LocalAccessibilityDamage {
-        let mut new_damage = LocalAccessibilityDamage::empty();
-        if local_damage.is_empty() {
-            return new_damage;
-        }
-
-        update.counters.nodes_updated_from_tree += 1;
-
-        if local_damage.contains(LocalAccessibilityDamage::SubtreeChanged) ||
-            local_damage.contains(LocalAccessibilityDamage::RoleChanged)
-        {
-            if let Some(text) = self.label_from_descendants() {
-                new_damage.insert(self.set_label(text.as_str()));
-            } else {
-                new_damage.insert(self.clear_label());
-            }
-        }
-
-        new_damage
-    }
-
-    fn label_from_descendants(&self) -> Option<String> {
-        if !NAME_FROM_CONTENTS_ROLES.contains(&self.role()) {
-            return None;
-        }
+    fn text_from_descendants(&self) -> String {
         let mut children = VecDeque::from_iter(self.children().cloned());
         let mut text = String::new();
         while let Some(child) = children.pop_front() {
@@ -459,7 +562,7 @@ impl AccessibilityNode {
                 },
             }
         }
-        Some(text.trim().to_owned())
+        text.trim().to_owned()
     }
 
     pub(super) fn print(&self, print_tree: &mut PrintTree, tree: &AccessibilityTree) {
@@ -766,6 +869,9 @@ fn role_from_dom_node(dom_node: &ServoLayoutNode<'_>) -> Role {
     if let Some(dom_element) = dom_node.as_element() {
         role_from_role_attribute(&dom_element).unwrap_or_else(|| {
             let local_name = dom_element.local_name().to_ascii_lowercase();
+            if local_name == local_name!("a") && dom_element.attribute(&ns!(), &local_name!("href")).is_some() {
+                return Role::Link;
+            }
             *HTML_ELEMENT_ROLE_MAPPINGS
                 .get(&local_name)
                 .unwrap_or(&Role::GenericContainer)
@@ -868,6 +974,7 @@ static HTML_ELEMENT_ROLE_MAPPINGS: LazyLock<FxHashMap<LocalName, Role>> = LazyLo
         (local_name!("a"), Role::Link),
         (local_name!("article"), Role::Article),
         (local_name!("aside"), Role::Complementary),
+        (local_name!("button"), Role::Button),
         (local_name!("body"), Role::RootWebArea),
         (local_name!("footer"), Role::ContentInfo),
         (local_name!("h1"), Role::Heading),
@@ -888,4 +995,4 @@ static HTML_ELEMENT_ROLE_MAPPINGS: LazyLock<FxHashMap<LocalName, Role>> = LazyLo
 
 /// <https://w3c.github.io/aria/#namefromcontent>
 static NAME_FROM_CONTENTS_ROLES: LazyLock<FxHashSet<Role>> =
-    LazyLock::new(|| [(Role::Heading), (Role::Link)].into_iter().collect());
+    LazyLock::new(|| [Role::Heading, Role::Link, Role::Button].into_iter().collect());
