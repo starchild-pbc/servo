@@ -755,7 +755,30 @@ fn role_from_role_attribute(dom_element: &ServoLayoutElement<'_>) -> Option<Role
         .cloned()
 }
 
+fn is_css_visible(dom_node: &ServoLayoutNode<'_>) -> bool {
+    dom_node
+        .as_element()
+        .and_then(|element| {
+            element.style_data().map(|data| {
+                data.element_data
+                    .borrow()
+                    .styles
+                    .get_primary()
+                    .is_none_or(|style| {
+                        style.get_inherited_box().visibility ==
+                            style::computed_values::visibility::T::Visible
+                    })
+            })
+        })
+        .unwrap_or(true)
+}
+
 fn role_from_dom_node(dom_node: &ServoLayoutNode<'_>) -> Role {
+    // Ignore this node while allowing descendants to override its inherited CSS visibility.
+    // AccessKit's hidden flag would hide the entire subtree.
+    if !is_css_visible(dom_node) {
+        return Role::GenericContainer;
+    }
     if let Some(dom_element) = dom_node.as_element() {
         role_from_role_attribute(&dom_element).unwrap_or_else(|| {
             let local_name = dom_element.local_name().to_ascii_lowercase();
@@ -1045,11 +1068,6 @@ impl AccessibilityNode {
             let mut native = self.accesskit_node.clone();
             if let Some(data) = element.style_data() {
                 if let Some(style) = data.element_data.borrow().styles.get_primary() {
-                    if style.get_effects().opacity == 0.0 {
-                        native.set_hidden();
-                    } else {
-                        native.clear_hidden();
-                    }
                     if style.get_box().overflow_x != style::values::computed::Overflow::Visible
                         || style.get_box().overflow_y != style::values::computed::Overflow::Visible
                     {
@@ -1059,11 +1077,20 @@ impl AccessibilityNode {
                     }
                 }
             }
+            // Opacity affects painting, not accessibility exposure, even at a fade's first keyframe.
+            // CSS visibility is handled by role_from_dom_node and update_bounds_from_dom_node.
+            // Chrome's ComputeIsHiddenViaStyle and Firefox's VisibilityState check CSS visibility,
+            // not opacity. Safari tests exposed roles and bounds beneath an opacity-zero ancestor.
+            // Chrome: https://github.com/chromium/chromium/blob/858679667c2f151435464c15406411b564da855d/third_party/blink/renderer/modules/accessibility/ax_object.cc#L5157-L5191
+            // Firefox: https://github.com/mozilla-firefox/firefox/blob/47f2a88cbab9072c8f8f156494b92d6891e488fb/accessible/generic/LocalAccessible.cpp#L268-L354
+            // Safari: https://github.com/WebKit/WebKit/blob/feb800e394581aa497df302527b830fc7ae721b4/LayoutTests/accessibility/opacity-0-bounding-box.html#L14-L59
             if element.attribute_as_str(&ns!(), &local_name!("aria-hidden")) == Some("true")
                 || element.attribute(&ns!(), &local_name!("inert")).is_some()
                 || element.attribute(&ns!(), &local_name!("hidden")).is_some()
             {
                 native.set_hidden();
+            } else {
+                native.clear_hidden();
             }
             if element.attribute_as_str(&ns!(), &local_name!("aria-disabled")) == Some("true")
                 || element
@@ -1132,22 +1159,11 @@ impl AccessibilityNode {
         // TODO(#47163): A `display: contents` element generates no box either. Other
         // engines (Blink, WebKit, Gecko) compute its bounds as the union of the bounding boxes of
         // its rendered descendants.
-        let visible = dom_node
-            .as_element()
-            .and_then(|element| {
-                element.style_data().map(|data| {
-                    data.element_data
-                        .borrow()
-                        .styles
-                        .get_primary()
-                        .is_none_or(|style| {
-                            style.get_inherited_box().visibility
-                                == style::computed_values::visibility::T::Visible
-                        })
-                })
-            })
-            .unwrap_or(true);
-        self.viewport_bounds = if visible { bounds } else { None };
+        self.viewport_bounds = if is_css_visible(dom_node) {
+            bounds
+        } else {
+            None
+        };
     }
 
     fn text_from_descendants(&self) -> String {

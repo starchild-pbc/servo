@@ -11520,6 +11520,13 @@
       {}
      ]
     ],
+    "accessibility-update-opacity.html": [
+     "b73121ae99725335baece23c443729db7914abb4",
+     [
+      null,
+      {}
+     ]
+    ],
     "accessibility-update-partial-subtree-move-and-delete.html": [
      "8e61b0b1f2484d387efe2aebbaf81331fae4faf4",
      [
@@ -11529,6 +11536,13 @@
     ],
     "accessibility-update-text-change.html": [
      "c39136e64d3ced27ef7d04c0e722bc90f3af469a",
+     [
+      null,
+      {}
+     ]
+    ],
+    "accessibility-update-visibility.html": [
+     "6376564eb5a53c676dd696e07aff12afbd0b95fc",
      [
       null,
       {}

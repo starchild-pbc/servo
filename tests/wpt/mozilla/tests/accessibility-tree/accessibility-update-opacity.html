@@ -1,0 +1,60 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Opacity does not change accessibility exposure</title>
+<link rel="help" href="https://www.w3.org/TR/accname-1.2/#comp_hidden_not_referenced">
+<link rel="help"
+      href="https://github.com/chromium/chromium/blob/858679667c2f151435464c15406411b564da855d/third_party/blink/renderer/modules/accessibility/ax_object.cc#L5157-L5191"
+      title="Chrome's ComputeIsHiddenViaStyle checks CSS visibility, not opacity">
+<link rel="help"
+      href="https://github.com/mozilla-firefox/firefox/blob/47f2a88cbab9072c8f8f156494b92d6891e488fb/accessible/generic/LocalAccessible.cpp#L268-L354"
+      title="Firefox's VisibilityState checks CSS visibility, not opacity">
+<link rel="help"
+      href="https://github.com/WebKit/WebKit/blob/feb800e394581aa497df302527b830fc7ae721b4/LayoutTests/accessibility/opacity-0-bounding-box.html#L14-L59"
+      title="Safari tests exposed roles and bounds beneath an opacity-zero ancestor">
+<meta name="assert"
+      content="Opacity changes, including opacity-zero animation keyframes, preserve accessibility exposure.">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>
+  @keyframes fade-in {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+</style>
+<section id="container">
+  <button aria-label="Menu action">Menu action</button>
+</section>
+<script>
+  setup({ explicit_done: true });
+  window.onload = () => {
+    const container = document.getElementById("container");
+    ServoTestUtils.ensureAccessibilityActive();
+
+    test(t => {
+      t.add_cleanup(() => { container.style.opacity = ""; });
+      ServoTestUtils.forceAccessibilityUpdate();
+      for (const opacity of ["0", "0.5", "1"]) {
+        container.style.opacity = opacity;
+        const update = ServoTestUtils.forceAccessibilityUpdate();
+        assert_equals(update.nodesInTreeUpdate, 0,
+          `opacity ${opacity} must not change the accessibility tree`);
+      }
+    }, "Changing opacity does not hide or expose accessibility nodes");
+
+    test(t => {
+      t.add_cleanup(() => { container.style.animation = ""; });
+      ServoTestUtils.forceAccessibilityUpdate();
+      container.style.animation = "fade-in 1s linear both";
+      const start = ServoTestUtils.forceAccessibilityUpdate();
+      assert_equals(start.nodesInTreeUpdate, 0,
+        "The transparent start of a fade must remain accessible");
+      assert_equals(getComputedStyle(container).opacity, "0");
+      ServoTestUtils.advanceClock(1000);
+      const end = ServoTestUtils.forceAccessibilityUpdate();
+      assert_equals(end.nodesInTreeUpdate, 0,
+        "Completing a fade must not change the accessibility tree");
+      assert_equals(getComputedStyle(container).opacity, "1");
+    }, "A completed CSS fade preserves accessibility exposure");
+    done();
+  };
+</script>

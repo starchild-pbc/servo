@@ -1,0 +1,60 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>CSS visibility controls accessibility exposure</title>
+<link rel="help" href="https://www.w3.org/TR/accname-1.2/#comp_hidden_not_referenced">
+<link rel="help" href="https://github.com/chromium/chromium/blob/858679667c2f151435464c15406411b564da855d/third_party/blink/renderer/modules/accessibility/ax_object.cc#L5157-L5191">
+<link rel="help" href="https://github.com/mozilla-firefox/firefox/blob/47f2a88cbab9072c8f8f156494b92d6891e488fb/accessible/generic/LocalAccessible.cpp#L268-L354">
+<link rel="help"
+      href="https://github.com/WebKit/WebKit/blob/feb800e394581aa497df302527b830fc7ae721b4/LayoutTests/accessibility/visibility-visible-inside-hidden.html">
+<meta name="assert"
+      content="CSS visibility hides accessibility nodes without a layout box and allows visible descendants to override hidden ancestors.">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>
+  #control, #parent, #child { display: contents; }
+</style>
+<button id="control" aria-label="Control">Control</button>
+<nav id="parent" role="navigation" aria-label="Parent">
+  <button id="child" aria-label="Child">Child</button>
+</nav>
+<script>
+  setup({ explicit_done: true });
+  window.onload = () => {
+    const control = document.getElementById("control");
+    const parent = document.getElementById("parent");
+    const child = document.getElementById("child");
+    ServoTestUtils.ensureAccessibilityActive();
+
+    test(t => {
+      t.add_cleanup(() => { control.style.visibility = ""; });
+      ServoTestUtils.forceAccessibilityUpdate();
+      for (const visibility of ["hidden", "visible", "collapse", "visible"]) {
+        control.style.visibility = visibility;
+        const update = ServoTestUtils.forceAccessibilityUpdate();
+        assert_equals(update.nodesInTreeUpdate, 1,
+          `visibility ${visibility} must update accessibility without changing bounds`);
+      }
+    }, "CSS visibility updates accessibility even without a layout box");
+
+    test(t => {
+      t.add_cleanup(() => {
+        parent.style.visibility = "";
+        child.style.visibility = "";
+      });
+      ServoTestUtils.forceAccessibilityUpdate();
+      parent.style.visibility = "hidden";
+      assert_equals(ServoTestUtils.forceAccessibilityUpdate().nodesInTreeUpdate, 2,
+        "CSS visibility hides the parent and its inheriting child");
+      child.style.visibility = "visible";
+      assert_equals(ServoTestUtils.forceAccessibilityUpdate().nodesInTreeUpdate, 1,
+        "The child can become accessible while its parent stays hidden");
+      parent.style.visibility = "visible";
+      assert_equals(ServoTestUtils.forceAccessibilityUpdate().nodesInTreeUpdate, 1,
+        "Restoring the parent preserves the already-visible child");
+      child.style.visibility = "";
+      assert_equals(ServoTestUtils.forceAccessibilityUpdate().nodesInTreeUpdate, 0,
+        "Inheriting visibility: visible preserves accessibility exposure");
+    }, "Visible descendants can override a CSS-hidden ancestor");
+    done();
+  };
+</script>
