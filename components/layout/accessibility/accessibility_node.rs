@@ -73,7 +73,7 @@ pub(super) struct AccessibilityNode {
     explicit_label: Option<String>,
     labelled_by: Vec<String>,
     dom_id: Option<String>,
-    viewport_bounds: Option<accesskit::Rect>,
+    pending_viewport_bounds: Option<accesskit::Rect>,
 }
 
 impl AccessibilityNode {
@@ -93,7 +93,7 @@ impl AccessibilityNode {
             explicit_label: None,
             labelled_by: Vec::new(),
             dom_id: None,
-            viewport_bounds: None,
+            pending_viewport_bounds: None,
         }
     }
 
@@ -192,7 +192,10 @@ impl AccessibilityNode {
         }
     }
 
-    pub(super) fn update_relations_and_bounds(root: ArcRefCell<Self>, update: &mut AccessibilityUpdate) {
+    pub(super) fn update_relations_and_bounds(
+        root: ArcRefCell<Self>,
+        update: &mut AccessibilityUpdate,
+    ) {
         let mut nodes = vec![root];
         let mut index = 0;
         while index < nodes.len() {
@@ -247,23 +250,22 @@ impl AccessibilityNode {
                     node.clear_label();
                 },
             }
-            let mut transform = node
-                .accesskit_node
-                .transform()
-                .copied()
-                .unwrap_or(Affine::IDENTITY);
-            for ancestor in node.ancestors() {
-                transform = ancestor
-                    .borrow()
+            if let Some(bounds) = node.pending_viewport_bounds.take() {
+                let mut transform = node
                     .accesskit_node
                     .transform()
                     .copied()
-                    .unwrap_or(Affine::IDENTITY)
-                    * transform;
-            }
-            match node.viewport_bounds {
-                Some(bounds) => node.set_bounds(transform.inverse().transform_rect_bbox(bounds)),
-                None => node.clear_bounds(),
+                    .unwrap_or(Affine::IDENTITY);
+                for ancestor in node.ancestors() {
+                    transform = ancestor
+                        .borrow()
+                        .accesskit_node
+                        .transform()
+                        .copied()
+                        .unwrap_or(Affine::IDENTITY)
+                        * transform;
+                }
+                node.set_bounds(transform.inverse().transform_rect_bbox(bounds));
             }
             if node.dirty_state.updated() {
                 update.add(&mut node);
@@ -474,15 +476,20 @@ impl AccessibilityNode {
             let clips = style.get_box().overflow_x != style::values::computed::Overflow::Visible
                 || style.get_box().overflow_y != style::values::computed::Overflow::Visible;
             if clips != self.accesskit_node.clips_children() {
-                if clips { self.accesskit_node.set_clips_children(); } else { self.accesskit_node.clear_clips_children(); }
+                if clips {
+                    self.accesskit_node.set_clips_children();
+                } else {
+                    self.accesskit_node.clear_clips_children();
+                }
                 self.dirty_state |= DirtyState::Updated;
             }
-            if style.get_display().is_none() || style.get_effects().opacity == 0.0
+            local_damage.insert(self.set_role(role_from_dom_node(dom_node)));
+            if style.get_display().is_none()
                 || dom_element.attribute_as_str(&ns!(), &local_name!("aria-hidden")) == Some("true")
                 || dom_element.attribute(&ns!(), &local_name!("hidden")).is_some()
                 || dom_element.attribute(&ns!(), &local_name!("inert")).is_some()
             {
-                self.viewport_bounds = None;
+                self.pending_viewport_bounds = None;
                 self.clear_bounds();
                 local_damage.insert(self.set_hidden());
             } else {
@@ -531,7 +538,10 @@ impl AccessibilityNode {
         // TODO(#47163): A `display: contents` element generates no box either. Other
         // engines (Blink, WebKit, Gecko) compute its bounds as the union of the bounding boxes of
         // its rendered descendants.
-        self.viewport_bounds = bounds;
+        self.pending_viewport_bounds = bounds.filter(|_| is_css_visible(dom_node));
+        if self.pending_viewport_bounds.is_none() {
+            self.clear_bounds();
+        }
         local_damage
     }
 
@@ -859,11 +869,29 @@ fn role_from_role_attribute(dom_element: &ServoLayoutElement<'_>) -> Option<Role
         .cloned()
 }
 
+fn is_css_visible(dom_node: &ServoLayoutNode<'_>) -> bool {
+    dom_node.as_element().is_none_or(|element| {
+        element.style_data().is_none()
+            || element
+                .element_data()
+                .styles
+                .primary()
+                .get_inherited_box()
+                .visibility
+                == style::computed_values::visibility::T::Visible
+    })
+}
+
 fn role_from_dom_node(dom_node: &ServoLayoutNode<'_>) -> Role {
+    if !is_css_visible(dom_node) {
+        return Role::GenericContainer;
+    }
     if let Some(dom_element) = dom_node.as_element() {
         role_from_role_attribute(&dom_element).unwrap_or_else(|| {
             let local_name = dom_element.local_name().to_ascii_lowercase();
-            if local_name == local_name!("a") && dom_element.attribute(&ns!(), &local_name!("href")).is_some() {
+            if local_name == local_name!("a")
+                && dom_element.attribute(&ns!(), &local_name!("href")).is_some()
+            {
                 return Role::Link;
             }
             *HTML_ELEMENT_ROLE_MAPPINGS
@@ -965,7 +993,6 @@ impl DirtyState {
 static HTML_ELEMENT_ROLE_MAPPINGS: LazyLock<FxHashMap<LocalName, Role>> = LazyLock::new(|| {
     [
         // FIXME: only a with href!
-        (local_name!("a"), Role::Link),
         (local_name!("article"), Role::Article),
         (local_name!("aside"), Role::Complementary),
         (local_name!("button"), Role::Button),
