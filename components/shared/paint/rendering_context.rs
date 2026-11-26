@@ -26,12 +26,25 @@ use surfman::{
 };
 use webrender_api::units::{DeviceIntRect, DevicePixel};
 
+pub type ExternalTransformSampler = Arc<
+    dyn Fn() -> Vec<webrender_api::PropertyValue<webrender_api::units::LayoutTransform>>
+        + Send
+        + Sync,
+>;
+
 /// The `RenderingContext` trait defines a set of methods for managing
 /// an OpenGL or GLES rendering context.
 /// Implementors of this trait are responsible for handling the creation,
 /// management, and destruction of the rendering context and its associated
 /// resources.
 pub trait RenderingContext {
+    fn external_transform_id(&self, _name: &str) -> Option<std::num::NonZeroU32> {
+        None
+    }
+
+    fn external_transform_sampler(&self) -> Option<ExternalTransformSampler> {
+        None
+    }
     /// Prepare this [`RenderingContext`] to be rendered upon by Servo. For instance,
     /// by binding a framebuffer to the current OpenGL context.
     fn prepare_for_rendering(&self) {}

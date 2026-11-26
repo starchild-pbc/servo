@@ -188,6 +188,7 @@ bitflags! {
         const BlinkingCaret = 1 << 5;
         /// The observers of the refresh driver wait for a paint after the next frame start.
         const FrameStart = 1 << 6;
+        const ExternalTransform = 1 << 7;
     }
 }
 
@@ -512,6 +513,11 @@ impl Paint {
                     }
                 }
             },
+            PaintMessage::ResolveExternalTransform(webview_id, name, sender) => {
+                let id = self.maybe_painter(webview_id.into())
+                    .and_then(|painter| painter.rendering_context.external_transform_id(&name));
+                let _ = sender.send(id);
+            },
             PaintMessage::GenerateImageKey(webview_id, result_sender) => {
                 self.handle_generate_image_key(webview_id, result_sender);
             },
@@ -671,6 +677,9 @@ impl Paint {
                     painter.notify_pipeline_exited(webview_id, pipeline_id, pipeline_exit_source);
                 }
             },
+            PaintMessage::ResolveExternalTransform(_, _, sender) => {
+                let _ = sender.send(None);
+            },
             PaintMessage::GenerateImageKey(webview_id, result_sender) => {
                 self.handle_generate_image_key(webview_id, result_sender);
             },
@@ -751,6 +760,18 @@ impl Paint {
         self.painter(webview_id.into()).page_zoom(webview_id)
     }
 
+    pub fn request_external_transform_frame(&self, webview_id: WebViewId) {
+        let mut painter = self.painter_mut(webview_id.into());
+        let mut transaction = webrender::Transaction::new();
+        transaction.skip_scene_builder();
+        painter.generate_frame_with_tracking(
+            &mut transaction,
+            webrender_api::RenderReasons::ANIMATED_PROPERTY,
+            true,
+        );
+        painter.send_transaction(transaction);
+    }
+
     /// Render the WebRender scene to the active `RenderingContext`.
     pub fn render(&self, webview_id: WebViewId) {
         self.painter_mut(webview_id.into())
@@ -770,9 +791,12 @@ impl Paint {
         // when calling `handle_new_webrender_frame_ready`.
         let mut saw_webrender_frame_ready_for_painter = HashMap::new();
         messages.retain(|message| match message {
-            PaintMessage::NewWebRenderFrameReady(painter_id, _document_id, need_repaint) => {
+            PaintMessage::NewWebRenderFrameReady(painter_id, _document_id, need_repaint, tracked) => {
                 if let Some(painter) = self.maybe_painter(*painter_id) {
                     painter.decrement_pending_frames();
+                    if *tracked {
+                        painter.set_needs_repaint(RepaintReason::ExternalTransform);
+                    }
                     *saw_webrender_frame_ready_for_painter
                         .entry(*painter_id)
                         .or_insert(*need_repaint) |= *need_repaint;

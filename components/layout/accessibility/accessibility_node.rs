@@ -9,6 +9,7 @@ use std::sync::LazyLock;
 use accesskit::{Affine, NodeId, Role};
 use app_units::Au;
 use bitflags::bitflags;
+use embedder_traits::AccessibilityTransformBinding;
 use euclid::Rect;
 use layout_api::{
     ARIA_ROLE_TO_ACCESSKIT_ROLE, AccessibilityDamage, BoxAreaType, LayoutElement, LayoutNode,
@@ -74,6 +75,7 @@ pub(super) struct AccessibilityNode {
     labelled_by: Vec<String>,
     dom_id: Option<String>,
     pending_viewport_bounds: Option<accesskit::Rect>,
+    pub(super) binding: Option<AccessibilityTransformBinding>,
 }
 
 impl AccessibilityNode {
@@ -94,6 +96,7 @@ impl AccessibilityNode {
             labelled_by: Vec::new(),
             dom_id: None,
             pending_viewport_bounds: None,
+            binding: None,
         }
     }
 
@@ -516,6 +519,33 @@ impl AccessibilityNode {
         }
 
         update.counters.nodes_updated_bounds += 1;
+        let binding = dom_node.as_element().and_then(|element| {
+            element.style_data()?;
+            let data = element.element_data();
+            let style = data.styles.get_primary()?.get_box();
+            let name = style.transform.embedder_transform_name()?;
+            let id = context.layout_thread.external_transform_id(&name.0)?;
+            let rect = process_box_area_request(
+                context.layout_thread,
+                context.stacking_context_tree,
+                *dom_node,
+                BoxAreaType::Border,
+                BoxAreaInclusion::Inlines,
+            )?;
+            let origin = &style.transform_origin;
+            Some(AccessibilityTransformBinding {
+                id,
+                origin: [
+                    origin.horizontal.to_used_value(rect.size.width).to_f64_px(),
+                    origin.vertical.to_used_value(rect.size.height).to_f64_px(),
+                ],
+            })
+        });
+        if self.binding != binding {
+            self.binding = binding;
+            self.dirty_state |= DirtyState::Updated;
+        }
+
 
         let bounds = process_box_area_request(
             context.layout_thread,

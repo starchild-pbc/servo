@@ -729,6 +729,12 @@ impl WebView {
         self.servo().paint().capture_webrender(self.id());
     }
 
+    pub fn request_external_transform_frame(&self) {
+        self.servo()
+            .paint()
+            .request_external_transform_frame(self.id());
+    }
+
     /// Paint the contents of this [`WebView`] into its [`RenderingContext`].
     pub fn paint(&self) {
         self.servo().paint().render(self.id());
@@ -995,19 +1001,21 @@ impl WebView {
         let mut graft_node = AccesskitNode::new(Role::GenericContainer);
         graft_node.set_tree_id(grafted_tree_id);
         root_node.set_children(vec![graft_node_id]);
-        self.delegate().notify_accessibility_tree_update(
-            self.clone(),
-            TreeUpdate {
-                nodes: vec![(root_node_id, root_node), (graft_node_id, graft_node)],
-                tree: Some(Tree {
-                    root: root_node_id,
-                    toolkit_name: None,
-                    toolkit_version: None,
-                }),
-                tree_id: webview_accesskit_tree_id,
-                focus: root_node_id,
-            },
-        );
+        self.delegate()
+            .notify_accessibility_tree_update_with_transforms(
+                self.clone(),
+                TreeUpdate {
+                    nodes: vec![(root_node_id, root_node), (graft_node_id, graft_node)],
+                    tree: Some(Tree {
+                        root: root_node_id,
+                        toolkit_name: None,
+                        toolkit_version: None,
+                    }),
+                    tree_id: webview_accesskit_tree_id,
+                    focus: root_node_id,
+                },
+                &[],
+            );
     }
 
     /// After a new tree has been grafted, move focus to the graft node so that the grafted tree's
@@ -1019,22 +1027,32 @@ impl WebView {
         let root_node_id = NodeId(0);
         let graft_node_id = NodeId(1);
 
-        self.delegate().notify_accessibility_tree_update(
-            self.clone(),
-            TreeUpdate {
-                nodes: vec![],
-                tree: Some(Tree {
-                    root: root_node_id,
-                    toolkit_name: None,
-                    toolkit_version: None,
-                }),
-                tree_id: webview_accesskit_tree_id,
-                focus: graft_node_id,
-            },
-        );
+        self.delegate()
+            .notify_accessibility_tree_update_with_transforms(
+                self.clone(),
+                TreeUpdate {
+                    nodes: vec![],
+                    tree: Some(Tree {
+                        root: root_node_id,
+                        toolkit_name: None,
+                        toolkit_version: None,
+                    }),
+                    tree_id: webview_accesskit_tree_id,
+                    focus: graft_node_id,
+                },
+                &[],
+            );
     }
 
-    pub(crate) fn process_accessibility_tree_update(&self, tree_update: TreeUpdate, epoch: Epoch) {
+    pub(crate) fn process_accessibility_tree_update(
+        &self,
+        tree_update: TreeUpdate,
+        bindings: &[(
+            accesskit::NodeId,
+            embedder_traits::AccessibilityTransformBinding,
+        )],
+        epoch: Epoch,
+    ) {
         if self
             .inner()
             .grafted_accesskit_tree_epoch
@@ -1058,14 +1076,14 @@ impl WebView {
             self.inner_mut().grafted_accesskit_tree_epoch = Some(epoch);
 
             self.delegate()
-                .notify_accessibility_tree_update(self.clone(), tree_update);
+                .notify_accessibility_tree_update_with_transforms(self.clone(), tree_update, bindings);
 
             self.move_accessibility_focus_to_graft_node();
             return;
         }
 
         self.delegate()
-            .notify_accessibility_tree_update(self.clone(), tree_update);
+            .notify_accessibility_tree_update_with_transforms(self.clone(), tree_update, bindings);
     }
 
     /// Clear the session history of this [`WebView`]. The session history is also known

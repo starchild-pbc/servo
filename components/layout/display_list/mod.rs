@@ -197,6 +197,7 @@ impl InspectorHighlight {
 impl DisplayListBuilder<'_> {
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn build(
+        layout: &crate::layout_impl::LayoutThread,
         stacking_context_tree: &mut StackingContextTree,
         fragment_tree: &FragmentTree,
         image_resolver: Arc<ImageResolver>,
@@ -257,7 +258,7 @@ impl DisplayListBuilder<'_> {
         // Clear any caret color from previous display list constructions.
         builder.paint_info.caret_property_binding = None;
 
-        builder.add_all_spatial_nodes();
+        builder.add_all_spatial_nodes(layout);
 
         for clip in stacking_context_tree.clip_store.0.iter() {
             builder.add_clip_to_display_list(clip);
@@ -312,7 +313,7 @@ impl DisplayListBuilder<'_> {
         }
     }
 
-    pub(crate) fn add_all_spatial_nodes(&mut self) {
+    pub(crate) fn add_all_spatial_nodes(&mut self, layout: &crate::layout_impl::LayoutThread) {
         // A count of the number of SpatialTree nodes pushed to the WebRender display
         // list. This is merely to ensure that the currently-unused SpatialTreeItemKey
         // produced for every SpatialTree node is unique.
@@ -332,15 +333,55 @@ impl DisplayListBuilder<'_> {
 
             mapping.push(match &node.info {
                 SpatialTreeNodeInfo::ReferenceFrame(info) => {
-                    let spatial_id = self.wr().push_reference_frame(
-                        info.origin,
-                        *parent_spatial_node_id,
-                        info.transform_style,
-                        PropertyBinding::Value(*info.transform.to_transform()),
-                        info.kind,
-                    );
-                    self.wr().pop_reference_frame();
-                    spatial_id
+                    let mut push = |origin, parent, transform, kind| {
+                        let id = self.wr().push_reference_frame(
+                            origin,
+                            parent,
+                            info.transform_style,
+                            transform,
+                            kind,
+                        );
+                        self.wr().pop_reference_frame();
+                        id
+                    };
+                    if let Some(binding) = &info.external_transform
+                        && let Some(id) = layout.external_transform_id(&binding.name)
+                    {
+                        let identity = units::LayoutTransform::identity();
+                        let kind = wr::ReferenceFrameKind::Transform {
+                            is_2d_scale_translation: false,
+                            should_snap: false,
+                            paired_with_perspective: false,
+                        };
+                        let mut origin = info.origin;
+                        let mut parent = *parent_spatial_node_id;
+                        if binding.outer != identity {
+                            parent =
+                                push(origin, parent, PropertyBinding::Value(binding.outer), kind);
+                            origin = LayoutPoint::zero();
+                        }
+                        let live = PropertyBinding::Binding(
+                            PropertyBindingKey::new(id.get().into()),
+                            identity,
+                        );
+                        parent = push(origin, parent, live, kind);
+                        if binding.inner != identity {
+                            parent = push(
+                                LayoutPoint::zero(),
+                                parent,
+                                PropertyBinding::Value(binding.inner),
+                                info.kind,
+                            );
+                        }
+                        parent
+                    } else {
+                        push(
+                            info.origin,
+                            *parent_spatial_node_id,
+                            PropertyBinding::Value(*info.transform.to_transform()),
+                            info.kind,
+                        )
+                    }
                 },
                 SpatialTreeNodeInfo::Scroll(info) => {
                     self.wr().define_scroll_frame(

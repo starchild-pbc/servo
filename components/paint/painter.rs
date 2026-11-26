@@ -52,7 +52,7 @@ use webrender_api::{
     DocumentId, DynamicProperties, Epoch as WebRenderEpoch, ExternalScrollId, FontInstanceFlags,
     FontInstanceKey, FontInstanceOptions, FontInstancePlatformOptions, FontKey, FontVariation,
     ImageData, ImageKey, NativeFontHandle, PipelineId as WebRenderPipelineId, PropertyBinding,
-    PropertyBindingKey, PropertyValue, ReferenceFrameKind, RenderReasons, SampledScrollOffset,
+    PropertyValue, ReferenceFrameKind, RenderReasons, SampledScrollOffset,
     SpaceAndClipInfo, SpatialId, TransformStyle,
 };
 use wr_malloc_size_of::MallocSizeOfOps;
@@ -66,6 +66,28 @@ use crate::web_content_animation::WebContentAnimator;
 #[cfg(feature = "webgl")]
 use crate::webrender_external_images::WebGLExternalImages;
 use crate::webview_renderer::{PinchZoomResult, ScrollResult, UnknownWebView, WebViewRenderer};
+
+#[derive(Clone, Default)]
+struct PropertySampler {
+    transforms: Option<paint_api::rendering_context::ExternalTransformSampler>,
+    properties: Arc<std::sync::Mutex<DynamicProperties>>,
+}
+
+impl webrender::AsyncPropertySampler for PropertySampler {
+    fn register(&self) {}
+    fn deregister(&self) {}
+
+    fn sample(&self, _: DocumentId, _: Option<u64>) -> Vec<webrender::FrameMsg> {
+        let mut properties = self.properties.lock().unwrap().clone();
+        if let Some(sample) = &self.transforms {
+            properties.transforms.extend(sample());
+        }
+        vec![
+            webrender::FrameMsg::ResetDynamicProperties,
+            webrender::FrameMsg::AppendDynamicProperties(properties),
+        ]
+    }
+}
 
 /// A [`Painter`] is responsible for all of the painting to a particular [`RenderingContext`].
 /// This holds all of the WebRender specific data structures and state necessary for painting
@@ -129,12 +151,12 @@ pub(crate) struct Painter {
     /// for animated images, which only need to update their offset in the data.
     animation_image_cache: FxHashMap<ImageKey, Arc<Vec<u8>>>,
 
+    property_sampler: PropertySampler,
+
     /// A [`WebContentAnimator`] used to manage web content-derived animations. Currently this only
     /// manages blinking caret animations.
     web_content_animator: WebContentAnimator,
 
-    /// A counter used to generate new property binding keys for [`WebView`]s.
-    property_binding_key_counter: Cell<u64>,
 }
 
 impl Drop for Painter {
@@ -230,6 +252,10 @@ impl Painter {
                 .expect("Unable to initialize WebRender worker pool."),
         ));
 
+        let property_sampler = PropertySampler {
+            transforms: rendering_context.external_transform_sampler(),
+            ..Default::default()
+        };
         let painter_id = PainterId::next();
         let (mut webrender_renderer, webrender_api_sender) = webrender::create_webrender_instance(
             webrender_gl.clone(),
@@ -258,6 +284,7 @@ impl Painter {
                 // This ensures that we can use the `PainterId` as the `IdNamespace`, which allows mapping
                 // from `FontKey`, `FontInstanceKey`, and `ImageKey` back to `PainterId`.
                 namespace_alloc_by_client: true,
+                sampler: Some(Box::new(property_sampler.clone())),
                 render_backend_hooks: Some(Box::new(BoostWebRenderThread)),
                 scene_builder_hooks: Some(Box::new(BoostWebRenderThread)),
                 shared_font_namespace: Some(painter_id.into()),
@@ -293,22 +320,15 @@ impl Painter {
             last_mouse_move_position: None,
             frame_delayer: Default::default(),
             animation_image_cache: FxHashMap::default(),
+            property_sampler,
             web_content_animator: WebContentAnimator::new(
                 paint.event_loop_waker.clone_box(),
                 (*timer_refresh_driver).clone(),
             ),
-            property_binding_key_counter: Default::default(),
         };
         painter.assert_gl_framebuffer_complete();
         painter.clear_background();
         painter
-    }
-
-    fn generate_property_binding_key<T>(&self) -> PropertyBindingKey<T> {
-        let value = self.property_binding_key_counter.get();
-        self.property_binding_key_counter
-            .update(|counter| counter + 1);
-        PropertyBindingKey::<T>::new(value)
     }
 
     pub(crate) fn perform_updates(&mut self) {
@@ -393,7 +413,8 @@ impl Painter {
             return false;
         }
 
-        !self.refresh_driver.wait_to_paint()
+        repaint_reason.contains(RepaintReason::ExternalTransform)
+            || !self.refresh_driver.wait_to_paint()
     }
 
     /// Returns true if any animation callbacks (ie `requestAnimationFrame`) are waiting for a response.
@@ -425,6 +446,11 @@ impl Painter {
     #[servo_tracing::instrument(skip_all)]
     pub(crate) fn render(&mut self, time_profiler_channel: &ProfilerChan) {
         let refresh_driver = self.refresh_driver.clone();
+        let compositor_only = self
+            .needs_repaint
+            .get()
+            .contains(RepaintReason::ExternalTransform)
+            && refresh_driver.wait_to_paint();
         let notified_refresh_driver_observers = refresh_driver.notify_will_paint(self);
 
         if let Err(error) = self.rendering_context.make_current() {
@@ -455,7 +481,12 @@ impl Painter {
 
         // We've painted the default target, which means that from the embedder's perspective,
         // the scene no longer needs to be repainted.
-        self.needs_repaint.set(RepaintReason::empty());
+        if compositor_only {
+            self.needs_repaint
+                .set(self.needs_repaint.get() - RepaintReason::ExternalTransform);
+        } else {
+            self.needs_repaint.set(RepaintReason::empty());
+        }
 
         if !notified_refresh_driver_observers {
             self.set_needs_repaint(RepaintReason::FrameStart);
@@ -622,7 +653,16 @@ impl Painter {
 
     /// Queue a new frame in the transaction and increase the pending frames count.
     pub(crate) fn generate_frame(&self, transaction: &mut Transaction, reason: RenderReasons) {
-        transaction.generate_frame(0, true /* present */, false /* tracked */, reason);
+        self.generate_frame_with_tracking(transaction, reason, false);
+    }
+
+    pub(crate) fn generate_frame_with_tracking(
+        &self,
+        transaction: &mut Transaction,
+        reason: RenderReasons,
+        tracked: bool,
+    ) {
+        transaction.generate_frame(0, true /* present */, tracked, reason);
         self.pending_frames.set(self.pending_frames.get() + 1);
     }
 
@@ -675,11 +715,13 @@ impl Painter {
                 })
             })
             .collect();
-        transaction.append_dynamic_properties(DynamicProperties {
+        let properties = DynamicProperties {
             transforms,
             floats: Vec::new(),
             colors,
-        });
+        };
+        *self.property_sampler.properties.lock().unwrap() = properties.clone();
+        transaction.append_dynamic_properties(properties);
     }
 
     /// Set the root pipeline for our WebRender scene to a display list that consists of an iframe
@@ -1331,7 +1373,7 @@ impl Painter {
         webview: Box<dyn WebViewTrait>,
         viewport_details: ViewportDetails,
     ) {
-        let property_binding_key = self.generate_property_binding_key();
+        let property_binding_key = self.webrender_api.generate_property_binding_key();
         self.webview_renderers
             .entry(webview.id())
             .or_insert(WebViewRenderer::new(

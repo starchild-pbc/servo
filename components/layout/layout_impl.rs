@@ -216,6 +216,7 @@ pub struct LayoutThread {
 
     /// Cross-process access to the `Paint` API.
     paint_api: CrossProcessPaintApi,
+    external_transform_ids: RefCell<FxHashMap<String, Option<std::num::NonZeroU32>>>,
 
     /// Debug options, copied from configuration to this `LayoutThread` in order
     /// to avoid having to constantly access the thread-safe global options.
@@ -858,6 +859,19 @@ impl Layout for LayoutThread {
 }
 
 impl LayoutThread {
+    pub(crate) fn external_transform_id(&self, name: &str) -> Option<std::num::NonZeroU32> {
+        if let Some(id) = self.external_transform_ids.borrow().get(name) {
+            return *id;
+        }
+        let id = self
+            .paint_api
+            .resolve_external_transform(self.webview_id, name);
+        self.external_transform_ids
+            .borrow_mut()
+            .insert(name.to_owned(), id);
+        id
+    }
+
     fn new(config: LayoutConfig) -> LayoutThread {
         // Let webrender know about this pipeline by sending an empty display list.
         config
@@ -924,6 +938,7 @@ impl LayoutThread {
             fragment_tree: Default::default(),
             stacking_context_tree: Default::default(),
             paint_api: config.paint_api,
+            external_transform_ids: Default::default(),
             stylist: Stylist::new(device, QuirksMode::NoQuirks),
             resolved_images_cache: Default::default(),
             debug: opts::get().debug.clone(),
@@ -1079,6 +1094,7 @@ impl LayoutThread {
             accessibility_context,
         );
         if let Some(tree_update) = tree_update {
+            let bindings = accessibility_tree.transform_bindings(&tree_update);
             // FIXME: Handle send error. Could have a method on accessibility tree to
             // finalise after sending, removing accessibility damage? On fail, retain damage
             // for next reflow, as well as retaining document.needs_accessibility_update.
@@ -1087,6 +1103,7 @@ impl LayoutThread {
                 .send(EmbedderMsg::AccessibilityTreeUpdate(
                     self.webview_id,
                     tree_update,
+                    bindings,
                     accessibility_tree.embedder_epoch(),
                 ));
         }
@@ -1649,6 +1666,7 @@ impl LayoutThread {
         };
 
         let built_display_list = DisplayListBuilder::build(
+            self,
             stacking_context_tree,
             fragment_tree,
             image_resolver.clone(),

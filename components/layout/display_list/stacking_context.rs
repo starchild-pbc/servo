@@ -11,8 +11,8 @@ use embedder_traits::ViewportDetails;
 use euclid::{Point2D, Rect, SideOffsets2D, Size2D};
 use malloc_size_of_derive::MallocSizeOf;
 use paint_api::display_list::{
-    AxesScrollSensitivity, PaintDisplayListInfo, ReferenceFrameNodeInfo, ScrollType,
-    ScrollableNodeInfo, SpatialTreeNodeInfo, StickyNodeInfo, TouchAction,
+    AxesScrollSensitivity, ExternalTransform, PaintDisplayListInfo, ReferenceFrameNodeInfo,
+    ScrollType, ScrollableNodeInfo, SpatialTreeNodeInfo, StickyNodeInfo, TouchAction,
 };
 use servo_base::id::ScrollTreeNodeId;
 use servo_base::print_tree::PrintTree;
@@ -316,6 +316,7 @@ impl StackingContextTree {
         parent_scroll_node_id: ScrollTreeNodeId,
         transform_style: wr::TransformStyle,
         transform: LayoutTransform,
+        external_transform: Option<Box<ExternalTransform>>,
         kind: wr::ReferenceFrameKind,
     ) -> ScrollTreeNodeId {
         self.paint_info.scroll_tree.add_scroll_tree_node(
@@ -325,6 +326,7 @@ impl StackingContextTree {
                 frame_origin_for_query,
                 transform_style,
                 transform: transform.into(),
+                external_transform,
                 kind,
             }),
         )
@@ -651,6 +653,7 @@ impl Fragment {
 }
 
 struct ReferenceFrameData {
+    external_transform: Option<Box<ExternalTransform>>,
     origin: PhysicalPoint<Au>,
     transform: LayoutTransform,
     kind: wr::ReferenceFrameKind,
@@ -754,6 +757,7 @@ impl BoxFragment {
                 .unwrap_or(containing_block.scroll_node_id),
             style.used_transform_style(self.base.flags).to_webrender(),
             reference_frame_data.transform,
+            reference_frame_data.external_transform,
             reference_frame_data.kind,
         );
 
@@ -1033,6 +1037,7 @@ impl BoxFragmentWithStyle<'_> {
             new_scroll_node_id,
             wr::TransformStyle::Flat,
             perspective,
+            None,
             wr::ReferenceFrameKind::Perspective {
                 scrolling_relative_to,
             },
@@ -1385,7 +1390,21 @@ impl BoxFragment {
         let relative_border_rect = self.border_rect();
         let border_rect = relative_border_rect.translate(containing_block_rect.origin.to_vector());
         let transform = self.calculate_transform_matrix(&border_rect)?;
+        let external_transform = self
+            .style()
+            .get_box()
+            .transform
+            .embedder_transform_name()
+            .map(|name| {
+                let (x, y, z) = self.transform_origin(&border_rect);
+                Box::new(ExternalTransform {
+                    name: name.0.to_string(),
+                    outer: LayoutTransform::translation(x, y, z).then(&transform),
+                    inner: LayoutTransform::translation(-x, -y, -z),
+                })
+            });
         Some(ReferenceFrameData {
+            external_transform,
             origin: border_rect.origin,
             transform,
             kind: wr::ReferenceFrameKind::Transform {
@@ -1437,6 +1456,12 @@ impl BoxFragment {
             .then_scale(scale.0, scale.1, scale.2)
             .then(&translation);
 
+        let (x, y, z) = self.transform_origin(border_rect);
+        Some(transform.change_basis(x, y, z))
+    }
+
+    fn transform_origin(&self, border_rect: &Rect<Au, CSSPixel>) -> (f32, f32, f32) {
+        let style = self.style();
         let transform_origin = &style.get_box().transform_origin;
         let transform_origin_x = transform_origin
             .horizontal
@@ -1448,7 +1473,7 @@ impl BoxFragment {
             .to_f32_px();
         let transform_origin_z = transform_origin.depth.px();
 
-        Some(transform.change_basis(transform_origin_x, transform_origin_y, transform_origin_z))
+        (transform_origin_x, transform_origin_y, transform_origin_z)
     }
 
     /// Returns the 4D matrix representing this fragment's perspective.

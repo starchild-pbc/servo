@@ -459,6 +459,12 @@ impl From<ConsoleLogLevel> for log::Level {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+pub struct AccessibilityTransformBinding {
+    pub id: std::num::NonZeroU32,
+    pub origin: [f64; 2],
+}
+
 /// Information about a single Bluetooth device.
 #[derive(Clone, Deserialize, Serialize)]
 pub struct BluetoothDeviceDescription {
@@ -571,7 +577,12 @@ pub enum EmbedderMsg {
     /// and the embedder can continue processing it, if necessary.
     InputEventsHandled(WebViewId, Vec<InputEventOutcome>),
     /// Send the embedder an accessibility tree update.
-    AccessibilityTreeUpdate(WebViewId, TreeUpdate, Epoch),
+    AccessibilityTreeUpdate(
+        WebViewId,
+        TreeUpdate,
+        Vec<(accesskit::NodeId, AccessibilityTransformBinding)>,
+        Epoch,
+    ),
 }
 
 impl Debug for EmbedderMsg {

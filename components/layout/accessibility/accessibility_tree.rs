@@ -585,6 +585,20 @@ impl AccessibilityTree {
         self.opaque_node_to_id.get(&opaque).cloned()
     }
 
+    pub(crate) fn transform_bindings(
+        &self,
+        update: &accesskit::TreeUpdate,
+    ) -> Vec<(NodeId, embedder_traits::AccessibilityTransformBinding)> {
+        update
+            .nodes
+            .iter()
+            .filter_map(|(id, _)| {
+                let binding = self.node_for_id(*id)?.borrow().binding?;
+                Some((*id, binding))
+            })
+            .collect()
+    }
+
     pub(crate) fn embedder_epoch(&self) -> Epoch {
         self.embedder_epoch
     }

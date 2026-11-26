@@ -1078,6 +1078,18 @@ pub trait WebViewDelegate {
     /// <https://developer.mozilla.org/en-US/docs/Web/API/Console_API>
     fn show_console_message(&self, _webview: WebView, _level: ConsoleLogLevel, _message: String) {}
 
+    fn notify_accessibility_tree_update_with_transforms(
+        &self,
+        webview: WebView,
+        tree_update: accesskit::TreeUpdate,
+        _bindings: &[(
+            accesskit::NodeId,
+            embedder_traits::AccessibilityTransformBinding,
+        )],
+    ) {
+        self.notify_accessibility_tree_update(webview, tree_update);
+    }
+
     /// There is a new accessibility tree update from this [`WebView`].
     ///
     /// Generally the impl should send this update to an AccessKit adapter, but it may need to queue

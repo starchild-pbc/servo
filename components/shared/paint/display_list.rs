@@ -211,12 +211,20 @@ impl StickyNodeInfo {
 }
 
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+pub struct ExternalTransform {
+    pub name: String,
+    pub outer: webrender_api::units::LayoutTransform,
+    pub inner: webrender_api::units::LayoutTransform,
+}
+
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct ReferenceFrameNodeInfo {
     pub origin: LayoutPoint,
     /// Origin of this frame relative to the document for bounding box queries.
     pub frame_origin_for_query: LayoutPoint,
     pub transform_style: TransformStyle,
     pub transform: FastLayoutTransform,
+    pub external_transform: Option<Box<ExternalTransform>>,
     pub kind: ReferenceFrameKind,
 }
 
@@ -1089,6 +1097,7 @@ impl PaintDisplayListInfo {
                 frame_origin_for_query: Default::default(),
                 transform_style: TransformStyle::Flat,
                 transform: FastLayoutTransform::identity(),
+                external_transform: None,
                 kind: ReferenceFrameKind::default(),
             }),
         );

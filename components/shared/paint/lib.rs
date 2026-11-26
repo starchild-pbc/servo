@@ -94,7 +94,7 @@ pub enum PaintMessage {
     /// WebRender has produced a new frame. This message informs `Paint` that
     /// the frame is ready. It contains a bool to indicate if it needs to composite, the
     /// `DocumentId` of the new frame and the `PainterId` of the associated painter.
-    NewWebRenderFrameReady(PainterId, DocumentId, bool),
+    NewWebRenderFrameReady(PainterId, DocumentId, bool, bool),
     /// Script or the Constellation is notifying the renderer that a Pipeline has finished
     /// shutting down. The renderer will not discard the Pipeline until both report that
     /// they have fully shut it down, to avoid recreating it due to any subsequent
@@ -141,6 +141,7 @@ pub enum PaintMessage {
     /// Create a new image key. The result will be returned via the
     /// provided channel sender.
     GenerateImageKey(WebViewId, GenericSender<ImageKey>),
+    ResolveExternalTransform(WebViewId, String, GenericSender<Option<std::num::NonZeroU32>>),
     /// The same as the above but it will be forwarded to the pipeline instead
     /// of send via a channel.
     GenerateImageKeysForPipeline(WebViewId, PipelineId),
@@ -366,6 +367,22 @@ impl CrossProcessPaintApi {
         if let Err(error) = self.0.send(PaintMessage::GenerateFrame(painter_ids)) {
             warn!("Error generating frame: {error}");
         }
+    }
+
+    pub fn resolve_external_transform(
+        &self,
+        webview_id: WebViewId,
+        name: &str,
+    ) -> Option<std::num::NonZeroU32> {
+        let (sender, receiver) = generic_channel::channel().unwrap();
+        self.0
+            .send(PaintMessage::ResolveExternalTransform(
+                webview_id,
+                name.to_owned(),
+                sender,
+            ))
+            .ok()?;
+        receiver.recv().ok().flatten()
     }
 
     /// Create a new image key. Blocks until the key is available.

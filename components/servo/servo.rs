@@ -857,9 +857,9 @@ impl ServoInner {
                     warn!("Failed to respond to GetScreenMetrics: {error}");
                 }
             },
-            EmbedderMsg::AccessibilityTreeUpdate(webview_id, tree_update, epoch) => {
+            EmbedderMsg::AccessibilityTreeUpdate(webview_id, tree_update, bindings, epoch) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
-                    webview.process_accessibility_tree_update(tree_update, epoch);
+                    webview.process_accessibility_tree_update(tree_update, &bindings, epoch);
                 }
             },
         }
