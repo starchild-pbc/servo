@@ -9,11 +9,11 @@ use std::time::Instant;
 
 use crossbeam_channel::Sender;
 use embedder_traits::{
-    AnimationState, InputEvent, InputEventAndId, InputEventId, InputEventResult, MouseButton,
-    MouseButtonAction, MouseButtonEvent, MouseMoveEvent, PaintHitTestResult, Scroll, TouchEvent,
-    TouchEventType, ViewportDetails, WebViewPoint, WheelEvent,
+    AnimationState, InputEvent, InputEventAndId, InputEventId, InputEventResult,
+    PaintHitTestResult, Scroll, TouchEvent, TouchEventType, ViewportDetails, WebViewPoint,
+    WheelEvent,
 };
-use euclid::{Scale, Size2D, Vector2D};
+use euclid::{Box2D, Rect, Scale, Size2D, Vector2D};
 use log::{debug, warn};
 use malloc_size_of::MallocSizeOf;
 use paint_api::display_list::{ScrollType, SpatialTreeNodeInfo};
@@ -26,11 +26,14 @@ use servo_base::id::{PipelineId, WebViewId};
 use servo_constellation_traits::{
     EmbedderToConstellationMessage, ScrollStateUpdate, WindowSizeType,
 };
-use servo_geometry::DeviceIndependentPixel;
+use servo_geometry::{DeviceIndependentPixel, FastLayoutTransform, au_rect_to_f32_rect};
 use style_traits::CSSPixel;
 use webrender::RenderApi;
-use webrender_api::units::{DevicePixel, DevicePoint, DeviceRect, DeviceVector2D, LayoutVector2D};
-use webrender_api::{DocumentId, ExternalScrollId, ScrollLocation};
+use webrender_api::units::{
+    Au, DevicePixel, DevicePoint, DeviceRect, DeviceVector2D, LayoutTransform, LayoutVector2D,
+    RectExt,
+};
+use webrender_api::{DocumentId, ExternalScrollId, PropertyBindingKey, ScrollLocation};
 
 use crate::paint::RepaintReason;
 use crate::painter::Painter;
@@ -124,9 +127,10 @@ pub(crate) struct WebViewRenderer {
     /// A [`ViewportDescription`] for this [`WebViewRenderer`], which contains the limitations
     /// and initial values for zoom derived from the `viewport` meta tag in web content.
     viewport_description: ViewportDescription,
-
     /// The dimensions of the screen on which this WebView is rendering.
     screen_size: Size2D<f32, DevicePixel>,
+    /// The [`PropertyBindingKey`] that this [`WebViewRenderer`] uses for pinch zoom.
+    pinch_zoom_property_binding_key: PropertyBindingKey<LayoutTransform>,
 
     //
     // Data that is shared with the parent renderer.
@@ -146,6 +150,7 @@ impl WebViewRenderer {
         embedder_to_constellation_sender: Sender<EmbedderToConstellationMessage>,
         refresh_driver: Rc<BaseRefreshDriver>,
         webrender_document: DocumentId,
+        pinch_zoom_property_binding_key: PropertyBindingKey<LayoutTransform>,
     ) -> Self {
         let hidpi_scale_factor = viewport_details.hidpi_scale_factor;
         let size = viewport_details.size * viewport_details.hidpi_scale_factor;
@@ -171,6 +176,7 @@ impl WebViewRenderer {
             embedder_to_constellation_sender,
             refresh_driver,
             webrender_document,
+            pinch_zoom_property_binding_key,
         }
     }
 
@@ -677,12 +683,17 @@ impl WebViewRenderer {
         reached_constellation
     }
 
-    fn on_touch_up(&mut self, render_api: &RenderApi, event: TouchEvent, id: InputEventId) -> bool {
+    fn on_touch_up(
+        &mut self,
+        render_api: &RenderApi,
+        mut event: TouchEvent,
+        id: InputEventId,
+    ) -> bool {
         let touch_id = event.touch_id;
         let point = event
             .point
             .as_device_point(self.device_pixels_per_page_pixel());
-        let action = self.touch_handler.on_touch_up(
+        let (action, pending_click) = self.touch_handler.on_touch_up(
             event.touch_id,
             point,
             self.device_pixels_per_page_pixel_not_including_pinch_zoom()
@@ -695,6 +706,10 @@ impl WebViewRenderer {
                 .move_allowed(self.touch_handler.current_sequence_id)
         {
             self.pending_scroll_zoom_events.push(action);
+        }
+        // Tag taps so script can generate the compatibility mouse events.
+        if pending_click {
+            event.can_synthesize_mouse_events = true;
         }
         let reached_constellation = self.send_touch_event(render_api, event, id);
         self.touch_handler
@@ -726,7 +741,6 @@ impl WebViewRenderer {
 
     fn on_touch_event_processed(
         &mut self,
-        render_api: &RenderApi,
         pending_touch_input_event: PendingTouchInputEvent,
         result: InputEventResult,
     ) {
@@ -736,9 +750,11 @@ impl WebViewRenderer {
             touch_id,
         } = pending_touch_input_event;
 
-        if result.contains(InputEventResult::DefaultPrevented) {
+        // A touch is left to the compositor only if neither script nor a user agent widget
+        // process it.
+        if result.intersects(InputEventResult::DefaultPrevented | InputEventResult::Consumed) {
             debug!(
-                "Touch event {:?} in sequence {:?} prevented!",
+                "Touch event {:?} in sequence {:?} prevented or consumed",
                 event_type, sequence_id
             );
             match event_type {
@@ -778,7 +794,7 @@ impl WebViewRenderer {
                         return;
                     };
                     match info.state {
-                        TouchSequenceState::PendingClick(_) => {
+                        TouchSequenceState::PendingClick => {
                             info.state = TouchSequenceState::Finished;
                             self.touch_handler.remove_touch_sequence(sequence_id);
                         }
@@ -849,13 +865,8 @@ impl WebViewRenderer {
                         return;
                     };
                     match info.state {
-                        TouchSequenceState::PendingClick(point) => {
+                        TouchSequenceState::PendingClick => {
                             info.state = TouchSequenceState::Finished;
-                            // PreventDefault from touch_down may have been processed after
-                            // touch_up already occurred.
-                            if !info.prevent_click {
-                                self.simulate_mouse_click(render_api, point);
-                            }
                             self.touch_handler.remove_touch_sequence(sequence_id);
                         }
                         TouchSequenceState::ScrollingAnimation { .. } => {
@@ -884,33 +895,6 @@ impl WebViewRenderer {
                 }
             }
         }
-    }
-
-    /// <http://w3c.github.io/touch-events/#mouse-events>
-    fn simulate_mouse_click(&mut self, render_api: &RenderApi, point: DevicePoint) {
-        let button = MouseButton::Primary;
-        self.dispatch_input_event_with_hit_testing(
-            render_api,
-            InputEvent::MouseMove(MouseMoveEvent::new_compatibility_for_touch(point.into())).into(),
-        );
-        self.dispatch_input_event_with_hit_testing(
-            render_api,
-            InputEvent::MouseButton(MouseButtonEvent::new(
-                MouseButtonAction::Down,
-                button,
-                point.into(),
-            ))
-            .into(),
-        );
-        self.dispatch_input_event_with_hit_testing(
-            render_api,
-            InputEvent::MouseButton(MouseButtonEvent::new(
-                MouseButtonAction::Up,
-                button,
-                point.into(),
-            ))
-            .into(),
-        );
     }
 
     pub(crate) fn notify_scroll_event(&mut self, scroll: Scroll, point: WebViewPoint) {
@@ -1249,6 +1233,10 @@ impl WebViewRenderer {
         PinchZoomResult::DidPinchZoom
     }
 
+    pub(crate) fn pinch_zoom_property_binding_key(&self) -> PropertyBindingKey<LayoutTransform> {
+        self.pinch_zoom_property_binding_key
+    }
+
     /// Set the page zoom for this renderer, returning `true` if the value actually changed.
     pub(crate) fn set_page_zoom(
         &mut self,
@@ -1375,7 +1363,6 @@ impl WebViewRenderer {
 
     pub(crate) fn notify_input_event_handled(
         &mut self,
-        render_api: &RenderApi,
         repaint_reason: &Cell<RepaintReason>,
         id: InputEventId,
         result: InputEventResult,
@@ -1383,7 +1370,7 @@ impl WebViewRenderer {
         if let Some(pending_touch_input_event) =
             self.touch_handler.take_pending_touch_input_event(id)
         {
-            self.on_touch_event_processed(render_api, pending_touch_input_event, result);
+            self.on_touch_event_processed(pending_touch_input_event, result);
             self.touch_handler
                 .add_touch_move_refresh_observer_if_necessary(
                     self.refresh_driver.clone(),
@@ -1399,6 +1386,80 @@ impl WebViewRenderer {
                 DeviceVector2D::new(-wheel_event.delta.x as f32, -wheel_event.delta.y as f32);
             self.notify_scroll_event(Scroll::Delta(scroll_delta.into()), wheel_event.point);
         }
+    }
+
+    /// Get the transform from page to device pixels of this [`WebViewRenderer`]
+    /// incorporating the device pixel ratio, page zoom, and pinch zoom.
+    pub(crate) fn root_transform(&self) -> LayoutTransform {
+        let pinch_zoom_transform = self.pinch_zoom.transform().to_untyped();
+        let device_pixels_per_page_pixel_not_including_pinch_zoom = self
+            .device_pixels_per_page_pixel_not_including_pinch_zoom()
+            .get();
+
+        LayoutTransform::scale(
+            device_pixels_per_page_pixel_not_including_pinch_zoom,
+            device_pixels_per_page_pixel_not_including_pinch_zoom,
+            1.0,
+        )
+        .then(&LayoutTransform::from_untyped(
+            &pinch_zoom_transform.to_3d(),
+        ))
+    }
+
+    /// If the pipeline is in the current frame tree, find its parent [`PipelineId`] and
+    /// [`PipelineDetails`]. If it is not in the current frame tree return `None`.
+    pub(crate) fn parent_pipeline(
+        &self,
+        pipeline_id: PipelineId,
+    ) -> Option<(PipelineId, &PipelineDetails)> {
+        let parent_id = self.pipelines.get(&pipeline_id)?.parent_pipeline_id?;
+        let parent = self.pipelines.get(&parent_id)?;
+        parent
+            .children
+            .contains(&pipeline_id)
+            .then_some((parent_id, parent))
+    }
+
+    /// Map a rectangle in pipeline viewport coordinates in the pipeline specified by the given
+    /// [`PipelineId`] into device coordinates relative to the WebView origin.
+    pub(crate) fn map_rect_to_device_pixel(
+        &self,
+        mut pipeline_id: PipelineId,
+        rect: Rect<Au, CSSPixel>,
+    ) -> DeviceRect {
+        let mut transform = FastLayoutTransform::identity();
+        while Some(pipeline_id) != self.root_pipeline_id {
+            let Some((parent_pipeline_id, parent_details)) = self.parent_pipeline(pipeline_id)
+            else {
+                break;
+            };
+            let Some((iframe_spatial_node, iframe_rect)) =
+                parent_details.iframes.get(&(pipeline_id.into()))
+            else {
+                break;
+            };
+
+            let pipeline_transform = &parent_details
+                .scroll_tree
+                .cumulative_node_to_root_transform(*iframe_spatial_node);
+            transform = transform
+                .then_translate(iframe_rect.top_left().to_vector())
+                .then(pipeline_transform);
+
+            pipeline_id = parent_pipeline_id;
+        }
+
+        let transform = transform.to_transform().then(&self.root_transform());
+        let rect = transform
+            .outer_transformed_rect(&au_rect_to_f32_rect(rect.cast_unit()))
+            .unwrap_or_default()
+            .to_box2d()
+            .cast_unit();
+        let webview_max_point = DevicePoint::zero() + self.rect.size().to_vector();
+        Box2D::new(
+            rect.min.clamp(DevicePoint::zero(), webview_max_point),
+            rect.max.clamp(DevicePoint::zero(), webview_max_point),
+        )
     }
 }
 

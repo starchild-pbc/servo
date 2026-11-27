@@ -39,6 +39,7 @@ use webrender_api::units::{DeviceIntRect, DevicePixel, DevicePoint, DeviceSize};
 use crate::clipboard_delegate::{ClipboardDelegate, DefaultClipboardDelegate};
 #[cfg(feature = "gamepad")]
 use crate::gamepad_delegate::{DefaultGamepadDelegate, GamepadDelegate};
+use crate::geolocation_delegate::{DefaultGeolocationDelegate, GeolocationDelegate};
 use crate::responders::AutomaticResponder;
 use crate::servo::PendingHandledInputEvent;
 use crate::webview_delegate::{CreateNewWebViewRequest, DefaultWebViewDelegate, WebViewDelegate};
@@ -102,6 +103,7 @@ pub(crate) struct WebViewInner {
     pub(crate) clipboard_delegate: Rc<dyn ClipboardDelegate>,
     #[cfg(feature = "gamepad")]
     pub(crate) gamepad_delegate: Rc<dyn GamepadDelegate>,
+    pub(crate) geolocation_delegate: Rc<dyn GeolocationDelegate>,
 
     /// AccessKit subtree id for this [`WebView`], if accessibility is active.
     ///
@@ -170,6 +172,9 @@ impl WebView {
             gamepad_delegate: builder
                 .gamepad_delegate
                 .unwrap_or_else(|| Rc::new(DefaultGamepadDelegate)),
+            geolocation_delegate: builder
+                .geolocation_delegate
+                .unwrap_or_else(|| Rc::new(DefaultGeolocationDelegate)),
             accesskit_tree_id: None,
             grafted_accesskit_tree_id: None,
             grafted_accesskit_tree_epoch: None,
@@ -179,7 +184,7 @@ impl WebView {
             status_text: None,
             page_title: None,
             favicon: None,
-            focused: false,
+            focused: true,
             animating: false,
             cursor: Cursor::Pointer,
             back_forward_list: Default::default(),
@@ -303,6 +308,11 @@ impl WebView {
         self.inner().gamepad_delegate.clone()
     }
 
+    /// Get the [`GeolocationDelegate`] associated with this [`WebView`].
+    pub fn geolocation_delegate(&self) -> Rc<dyn GeolocationDelegate> {
+        self.inner().geolocation_delegate.clone()
+    }
+
     /// Get the unique identifier for this [`WebView`].
     pub fn id(&self) -> WebViewId {
         self.inner().id
@@ -383,25 +393,17 @@ impl WebView {
         Ref::filter_map(self.inner(), |inner| inner.favicon.as_ref()).ok()
     }
 
-    pub(crate) fn set_favicon(self, new_value: Image) {
-        self.inner_mut().favicon = Some(new_value);
+    pub(crate) fn set_favicon(self, new_value: Option<Image>) {
+        if new_value.is_none() && self.inner().favicon.is_none() {
+            return;
+        }
+        self.inner_mut().favicon = new_value;
         self.delegate().notify_favicon_changed(self);
     }
 
-    /// Whether or not this [`WebView`] currently has the keyboard focus.
-    ///
-    /// The embedder can use [`WebViewDelegate::notify_focus_changed`] to subscribe
-    /// to changes in the  [`WebView`]'s focus state.
+    /// Whether or not this [`WebView`] currently has system focus.
     pub fn focused(&self) -> bool {
         self.inner().focused
-    }
-
-    pub(crate) fn set_focused(self, new_value: bool) {
-        if self.inner().focused == new_value {
-            return;
-        }
-        self.inner_mut().focused = new_value;
-        self.delegate().notify_focus_changed(self, new_value);
     }
 
     /// Get the current [`Cursor`] for this [`WebView`].
@@ -421,18 +423,18 @@ impl WebView {
         self.delegate().notify_cursor_changed(self, new_value);
     }
 
-    /// Notify Servo that this [`WebView`] has gained keyboard focus.
-    pub fn focus(&self) {
-        self.servo()
-            .constellation_proxy()
-            .send(EmbedderToConstellationMessage::FocusWebView(self.id()));
-    }
-
-    /// Notify Servo that this [`WebView`] has lost keyboard focus.
-    pub fn blur(&self) {
-        self.servo()
-            .constellation_proxy()
-            .send(EmbedderToConstellationMessage::BlurWebView);
+    /// Notify Servo that this [`WebView`] has gained or lost system focus.
+    ///
+    /// All [`WebView`]s start with system focus activated, so embedders are
+    /// expected to explicitly set this to false when the containing view loses
+    /// focus.
+    pub fn set_focused(&self, focused: bool) {
+        let old_focused = std::mem::replace(&mut self.inner_mut().focused, focused);
+        if old_focused != focused {
+            self.servo().constellation_proxy().send(
+                EmbedderToConstellationMessage::SetWebViewHasSystemFocus(self.id(), focused),
+            );
+        }
     }
 
     /// Whether or not this [`WebView`] has animating content, such as a CSS animation or
@@ -727,6 +729,12 @@ impl WebView {
         self.servo().paint().capture_webrender(self.id());
     }
 
+    pub fn request_external_transform_frame(&self) {
+        self.servo()
+            .paint()
+            .request_external_transform_frame(self.id());
+    }
+
     /// Paint the contents of this [`WebView`] into its [`RenderingContext`].
     pub fn paint(&self) {
         self.servo().paint().render(self.id());
@@ -909,6 +917,8 @@ impl WebView {
             self.inner_mut().grafted_accesskit_tree_epoch = None;
         }
 
+        self.send_accessibility_root_node();
+
         self.servo().constellation_proxy().send(
             EmbedderToConstellationMessage::SetAccessibilityActive(self.id(), active),
         );
@@ -991,22 +1001,58 @@ impl WebView {
         let mut graft_node = AccesskitNode::new(Role::GenericContainer);
         graft_node.set_tree_id(grafted_tree_id);
         root_node.set_children(vec![graft_node_id]);
-        self.delegate().notify_accessibility_tree_update(
-            self.clone(),
-            TreeUpdate {
-                nodes: vec![(root_node_id, root_node), (graft_node_id, graft_node)],
-                tree: Some(Tree {
-                    root: root_node_id,
-                    toolkit_name: None,
-                    toolkit_version: None,
-                }),
-                tree_id: webview_accesskit_tree_id,
-                focus: root_node_id,
-            },
-        );
+        self.delegate()
+            .notify_accessibility_tree_update_with_transforms(
+                self.clone(),
+                TreeUpdate {
+                    nodes: vec![(root_node_id, root_node), (graft_node_id, graft_node)],
+                    tree: Some(Tree {
+                        root: root_node_id,
+                        toolkit_name: None,
+                        toolkit_version: None,
+                    }),
+                    tree_id: webview_accesskit_tree_id,
+                    focus: root_node_id,
+                },
+                &[],
+            );
     }
 
-    pub(crate) fn process_accessibility_tree_update(&self, tree_update: TreeUpdate, epoch: Epoch) {
+    /// After a new tree has been grafted, move focus to the graft node so that the grafted tree's
+    /// focused node becomes the focused node for the webview.
+    fn move_accessibility_focus_to_graft_node(&self) {
+        let Some(webview_accesskit_tree_id) = self.inner().accesskit_tree_id else {
+            return;
+        };
+        let root_node_id = NodeId(0);
+        let graft_node_id = NodeId(1);
+
+        self.delegate()
+            .notify_accessibility_tree_update_with_transforms(
+                self.clone(),
+                TreeUpdate {
+                    nodes: vec![],
+                    tree: Some(Tree {
+                        root: root_node_id,
+                        toolkit_name: None,
+                        toolkit_version: None,
+                    }),
+                    tree_id: webview_accesskit_tree_id,
+                    focus: graft_node_id,
+                },
+                &[],
+            );
+    }
+
+    pub(crate) fn process_accessibility_tree_update(
+        &self,
+        tree_update: TreeUpdate,
+        bindings: &[(
+            accesskit::NodeId,
+            embedder_traits::AccessibilityTransformBinding,
+        )],
+        epoch: Epoch,
+    ) {
         if self
             .inner()
             .grafted_accesskit_tree_epoch
@@ -1023,11 +1069,21 @@ impl WebView {
             .grafted_accesskit_tree_epoch
             .is_none_or(|current| epoch > current)
         {
+            // This three-step process is necessary because we need the graft node to be the focused
+            // node in the WebView's accessibility tree, but we can't make it the focused node until
+            // the graft is completed by sending the initial tree update for the new tree.
             self.notify_document_accessibility_tree_id(tree_update.tree_id);
             self.inner_mut().grafted_accesskit_tree_epoch = Some(epoch);
+
+            self.delegate()
+                .notify_accessibility_tree_update_with_transforms(self.clone(), tree_update, bindings);
+
+            self.move_accessibility_focus_to_graft_node();
+            return;
         }
+
         self.delegate()
-            .notify_accessibility_tree_update(self.clone(), tree_update);
+            .notify_accessibility_tree_update_with_transforms(self.clone(), tree_update, bindings);
     }
 
     /// Clear the session history of this [`WebView`]. The session history is also known
@@ -1083,6 +1139,7 @@ pub struct WebViewBuilder {
     clipboard_delegate: Option<Rc<dyn ClipboardDelegate>>,
     #[cfg(feature = "gamepad")]
     gamepad_delegate: Option<Rc<dyn GamepadDelegate>>,
+    geolocation_delegate: Option<Rc<dyn GeolocationDelegate>>,
 }
 
 impl WebViewBuilder {
@@ -1102,6 +1159,7 @@ impl WebViewBuilder {
             clipboard_delegate: None,
             #[cfg(feature = "gamepad")]
             gamepad_delegate: None,
+            geolocation_delegate: None,
         }
     }
 
@@ -1157,6 +1215,16 @@ impl WebViewBuilder {
     #[cfg(feature = "gamepad")]
     pub fn gamepad_delegate(mut self, gamepad_delegate: Rc<dyn GamepadDelegate>) -> Self {
         self.gamepad_delegate = Some(gamepad_delegate);
+        self
+    }
+
+    /// Set the [`GeolocationDelegate`] for the `WebView` being created. The same
+    /// [`GeolocationDelegate`] can be shared among multiple `WebView`s.
+    pub fn geolocation_delegate(
+        mut self,
+        geolocation_delegate: Rc<dyn GeolocationDelegate>,
+    ) -> Self {
+        self.geolocation_delegate = Some(geolocation_delegate);
         self
     }
 

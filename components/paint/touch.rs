@@ -219,7 +219,7 @@ impl TouchSequenceInfo {
     fn is_finished(&self) -> bool {
         matches!(
             self.state,
-            Finished | ScrollingAnimation { .. } | PendingScrollAnimation { .. } | PendingClick(_)
+            Finished | ScrollingAnimation { .. } | PendingScrollAnimation { .. } | PendingClick
         )
     }
 
@@ -311,7 +311,7 @@ pub(crate) enum TouchSequenceState {
         cursor: DevicePoint,
     },
     /// The touch sequence is finished, but a click is still pending, waiting on script.
-    PendingClick(DevicePoint),
+    PendingClick,
     /// touch sequence finished.
     Finished,
 }
@@ -783,13 +783,12 @@ impl TouchHandler {
         point: Point2D<f32, DevicePixel>,
         scale: f32,
         now: Instant,
-    ) -> Option<ScrollZoomEvent> {
-        let sequence_started = self.try_get_current_touch_sequence()?.sequence_started;
-        let event_time = Self::elapsed_ms(sequence_started, now);
+    ) -> (Option<ScrollZoomEvent>, bool) {
         let Some(touch_sequence) = self.try_get_current_touch_sequence_mut() else {
             warn!("Current touch sequence not found");
-            return None;
+            return (None, false);
         };
+        let event_time = Self::elapsed_ms(touch_sequence.sequence_started, now);
         match touch_sequence
             .active_touch_points
             .iter()
@@ -800,7 +799,7 @@ impl TouchHandler {
             }
             None => {
                 warn!("Got a touchup event for a non-active touch point");
-                return None;
+                return (None, false);
             }
         };
         let action = match touch_sequence.state {
@@ -808,7 +807,7 @@ impl TouchHandler {
                 if touch_sequence.prevent_click {
                     touch_sequence.state = Finished;
                 } else {
-                    touch_sequence.state = PendingClick(point);
+                    touch_sequence.state = PendingClick;
                 }
                 None
             }
@@ -871,7 +870,7 @@ impl TouchHandler {
             }
             PendingScrollAnimation { .. }
             | ScrollingAnimation { .. }
-            | PendingClick(_)
+            | PendingClick
             | Finished => {
                 error!("Touch-up received after the touch sequence ended.");
                 None
@@ -882,6 +881,8 @@ impl TouchHandler {
         {
             touch_sequence.add_pending_touch_move_action(action);
         }
+
+        let pending_click = matches!(touch_sequence.state, PendingClick);
         #[cfg(debug_assertions)]
         if touch_sequence.active_touch_points.is_empty() {
             debug_assert!(
@@ -895,7 +896,7 @@ impl TouchHandler {
             touch_sequence.active_touch_points.len(),
             self.current_sequence_id
         );
-        action
+        (action, pending_click)
     }
 
     pub(crate) fn on_touch_cancel(

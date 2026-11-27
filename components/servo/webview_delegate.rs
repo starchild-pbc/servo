@@ -592,6 +592,11 @@ impl FilePicker {
         self.file_picker_request.allow_select_multiple
     }
 
+    /// Whether or not this file picker selects directories instead of files.
+    pub fn select_directory(&self) -> bool {
+        self.file_picker_request.select_directory
+    }
+
     /// Get the currently selected files in this [`FilePicker`]. This is initially the files that
     /// were previously selected before the picker is opened.
     pub fn current_paths(&self) -> &[PathBuf] {
@@ -931,9 +936,6 @@ pub trait WebViewDelegate {
     /// The status text of the currently loaded page in this [`WebView`] has changed. The new
     /// status text can accessed via [`WebView::status_text`].
     fn notify_status_text_changed(&self, _webview: WebView, _status: Option<String>) {}
-    /// This [`WebView`] has either become focused or lost focus. Whether or not the
-    /// [`WebView`] is focused can be accessed via [`WebView::focused`].
-    fn notify_focus_changed(&self, _webview: WebView, _focused: bool) {}
     /// This [`WebView`] has either started to animate or stopped animating. When a
     /// [`WebView`] is animating, it is up to the embedding application ensure that
     /// `Servo::spin_event_loop` is called at regular intervals in order to update the
@@ -943,7 +945,7 @@ pub trait WebViewDelegate {
     /// status can accessed via [`WebView::load_status`].
     fn notify_load_status_changed(&self, _webview: WebView, _status: LoadStatus) {}
     /// The [`Cursor`] of the currently loaded page in this [`WebView`] has changed. The new
-    /// cursor can accessed via [`WebView::cursor`].
+    /// cursor can be accessed via [`WebView::cursor`].
     fn notify_cursor_changed(&self, _webview: WebView, _cursor: Cursor) {}
     /// The favicon of the currently loaded page in this [`WebView`] has changed. The new
     /// favicon [`Image`](embedder_traits::Image) can accessed via [`WebView::favicon`].
@@ -1075,6 +1077,18 @@ pub trait WebViewDelegate {
     /// A console message was logged by content in this [`WebView`].
     /// <https://developer.mozilla.org/en-US/docs/Web/API/Console_API>
     fn show_console_message(&self, _webview: WebView, _level: ConsoleLogLevel, _message: String) {}
+
+    fn notify_accessibility_tree_update_with_transforms(
+        &self,
+        webview: WebView,
+        tree_update: accesskit::TreeUpdate,
+        _bindings: &[(
+            accesskit::NodeId,
+            embedder_traits::AccessibilityTransformBinding,
+        )],
+    ) {
+        self.notify_accessibility_tree_update(webview, tree_update);
+    }
 
     /// There is a new accessibility tree update from this [`WebView`].
     ///
@@ -1219,7 +1233,9 @@ mod test {
         let web_resource_request = || WebResourceRequest {
             method: Method::GET,
             headers: HeaderMap::default(),
-            url: Url::parse("https://example.com").expect("Guaranteed by argument"),
+            url: Url::parse("https://example.com")
+                .expect("Guaranteed by argument")
+                .into(),
             destination: content_security_policy::Destination::Document,
             referrer_url: None,
             is_for_main_frame: false,

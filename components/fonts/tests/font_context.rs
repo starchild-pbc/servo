@@ -14,11 +14,10 @@ mod font_context {
     use std::thread;
 
     use app_units::Au;
-    use fonts::platform::font::PlatformFont;
     use fonts::{
         FallbackFontSelectionOptions, FontContext, FontDescriptor, FontFamilyDescriptor,
-        FontIdentifier, FontSearchScope, FontTemplate, FontTemplates, LocalFontIdentifier,
-        PlatformFontMethods, SystemFontServiceMessage, SystemFontServiceProxy,
+        FontIdentifier, FontSearchScope, FontTemplate, FontTemplateDescriptor, FontTemplates,
+        LocalFontIdentifier, SkrifaFont, SystemFontServiceMessage, SystemFontServiceProxy,
         SystemFontServiceProxySender, fallback_font_families,
     };
     use icu_locale_core::subtags::Language;
@@ -27,6 +26,7 @@ mod font_context {
     use parking_lot::Mutex;
     use servo_arc::Arc as ServoArc;
     use servo_base::generic_channel::{self, GenericReceiver};
+    use skrifa::font::Blob;
     use style::ArcSlice;
     use style::computed_values::font_optical_sizing::T as FontOpticalSizing;
     use style::properties::longhands::font_variant_caps::computed_value::T as FontVariantCaps;
@@ -41,7 +41,7 @@ mod font_context {
     struct TestContext {
         context: FontContext,
         system_font_service: Arc<MockSystemFontService>,
-        system_font_service_proxy: SystemFontServiceProxy,
+        system_font_service_proxy: Arc<SystemFontServiceProxy>,
     }
 
     impl TestContext {
@@ -51,9 +51,12 @@ mod font_context {
             let mock_resource_threads = ResourceThreads::new(core_sender);
             let mock_paint_api = CrossProcessPaintApi::dummy();
 
-            let proxy_clone = Arc::new(system_font_service_proxy.to_sender().to_proxy());
             Self {
-                context: FontContext::new(proxy_clone, mock_paint_api, mock_resource_threads),
+                context: FontContext::new(
+                    system_font_service_proxy.clone(),
+                    mock_paint_api,
+                    mock_resource_threads,
+                ),
                 system_font_service,
                 system_font_service_proxy,
             }
@@ -83,7 +86,7 @@ mod font_context {
     }
 
     impl MockSystemFontService {
-        fn spawn() -> (Arc<MockSystemFontService>, SystemFontServiceProxy) {
+        fn spawn() -> (Arc<MockSystemFontService>, Arc<SystemFontServiceProxy>) {
             let (sender, receiver) = generic_channel::channel().unwrap();
             let system_font_service = Arc::new(Self::new());
 
@@ -94,7 +97,7 @@ mod font_context {
                 .expect("Thread spawning failed");
             (
                 system_font_service,
-                SystemFontServiceProxySender(sender).to_proxy(),
+                SystemFontServiceProxy::new(&SystemFontServiceProxySender(sender)),
             )
         }
 
@@ -127,7 +130,7 @@ mod font_context {
                         );
                     },
                     SystemFontServiceMessage::GetFontInstanceKey(_, result_sender) |
-                    SystemFontServiceMessage::GetFontInstance(_, _, _, _, _, result_sender) => {
+                    SystemFontServiceMessage::GetFontInstance(_, _, _, _, _, _, result_sender) => {
                         let _ = result_sender.send(FontInstanceKey(IdNamespace(0), 0));
                     },
                     SystemFontServiceMessage::GetFontKey(_, result_sender) => {
@@ -176,23 +179,21 @@ mod font_context {
             let mut path: PathBuf = [env!("CARGO_MANIFEST_DIR"), "tests", "support", "CSSTest"]
                 .iter()
                 .collect();
-            path.push(format!("{}.ttf", name));
+            path.push(format!("{name}.ttf"));
 
             let local_font_identifier = LocalFontIdentifier {
                 path: path.to_str().expect("Could not load test font").into(),
                 face_index: 0,
                 named_instance_index: 0,
             };
-            let handle = PlatformFont::new_from_local_font_identifier(
-                local_font_identifier.clone(),
-                None,
-                false,
-            )
-            .expect("Could not load test font");
+
+            let bytes = std::fs::read(&path).unwrap();
+            let skrifa_font = SkrifaFont::new(Blob::Shared(Arc::new(bytes)), 0).unwrap();
+            let descriptor = FontTemplateDescriptor::from_skrifa_font(&skrifa_font);
 
             family.add_template(FontTemplate::new(
                 FontIdentifier::Local(local_font_identifier),
-                handle.descriptor(),
+                descriptor,
                 None,
             ));
         }

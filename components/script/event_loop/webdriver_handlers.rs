@@ -2,9 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-#![cfg_attr(crown, allow(crown::jscontext_first_arg))]
-
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::CString;
 use std::ptr::NonNull;
 
@@ -12,18 +10,17 @@ use cookie::Cookie;
 use embedder_traits::{
     CustomHandlersAutomationMode, JSValue, JavaScriptEvaluationError,
     JavaScriptEvaluationResultSerializationError, WebDriverFrameId, WebDriverJSResult,
-    WebDriverLoadStatus,
 };
 use euclid::default::{Point2D, Rect, Size2D};
 use hyper_serde::Serde;
-use js::context::{JSContext, NoGC};
+use js::context::JSContext;
 use js::conversions::{FromJSValConvertible, jsstr_to_string};
-use js::jsapi::{HandleValueArray, JSITER_OWNONLY, JSType, PropertyDescriptor};
-use js::jsval::UndefinedValue;
+use js::gc::RootedVec;
+use js::jsapi::{HandleValueArray, Heap, JSITER_OWNONLY, JSType, PropertyDescriptor};
+use js::jsval::{JSVal, UndefinedValue};
 use js::realm::CurrentRealm;
 use js::rust::wrappers2::{
-    GetPropertyKeys, IsArgumentsObject, JS_CallFunctionName, JS_GetOwnPropertyDescriptorById,
-    JS_GetProperty, JS_GetPropertyById, JS_HasOwnProperty, JS_IsExceptionPending, JS_TypeOfValue,
+    IsArgumentsObject, JS_CallFunctionName, JS_HasOwnProperty, JS_TypeOfValue,
 };
 use js::rust::{HandleObject, HandleValue, IdVector};
 use net_traits::CookieSource::{HTTP, NonHTTP};
@@ -33,11 +30,17 @@ use script_bindings::codegen::GenericBindings::PermissionStatusBinding::{
 };
 use script_bindings::codegen::GenericBindings::ShadowRootBinding::ShadowRootMethods;
 use script_bindings::conversions::is_array_like;
+use script_bindings::js::{
+    GetPropertyKeys, JS_GetOwnPropertyDescriptorById, JS_GetProperty, JS_GetPropertyById,
+    JS_IsExceptionPending,
+};
 use script_bindings::num::Finite;
 use script_bindings::reflector::DomObject;
 use script_bindings::settings_stack::run_a_script;
+use servo_base::Epoch;
 use servo_base::generic_channel::{self, GenericOneshotSender, GenericSend, GenericSender};
 use servo_base::id::{BrowsingContextId, PipelineId};
+use servo_config::pref;
 use webdriver::command::SetPermissionState;
 use webdriver::error::ErrorStatus;
 
@@ -53,7 +56,7 @@ use crate::dom::bindings::codegen::Bindings::ElementBinding::{
 use crate::dom::bindings::codegen::Bindings::HTMLElementBinding::HTMLElementMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLInputElementBinding::HTMLInputElementMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLOptionElementBinding::HTMLOptionElementMethods;
-use crate::dom::bindings::codegen::Bindings::HTMLOrSVGElementBinding::FocusOptions;
+use crate::dom::bindings::codegen::Bindings::HTMLOrSVGOrMathMLElementBinding::FocusOptions;
 use crate::dom::bindings::codegen::Bindings::HTMLSelectElementBinding::HTMLSelectElementMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLTextAreaElementBinding::HTMLTextAreaElementMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
@@ -295,18 +298,19 @@ pub(crate) fn find_node_by_unique_id_in_document(
 }
 
 /// <https://w3c.github.io/webdriver/#dfn-link-text-selector>
-fn matching_links<'a>(
-    cx: &'a NoGC,
-    links: &'a NodeList,
+fn matching_links(
+    cx: &mut JSContext,
+    links: &NodeList,
     link_text: String,
     partial: bool,
-) -> impl Iterator<Item = String> + 'a {
+) -> Vec<String> {
+    let links: Vec<_> = links.iter(cx).map(|node| node.as_rooted()).collect();
     links
-        .iter(cx)
-        .filter(move |node| {
+        .into_iter()
+        .filter(|node| {
             let content = node
                 .downcast::<HTMLElement>()
-                .map(|element| element.InnerText())
+                .map(|element| element.InnerText(cx))
                 .map_or(String::new(), String::from)
                 .trim()
                 .to_owned();
@@ -317,6 +321,7 @@ fn matching_links<'a>(
             }
         })
         .map(|node| node.unique_id(node.owner_doc().window().pipeline_id()))
+        .collect()
 }
 
 fn all_matching_links(
@@ -331,7 +336,7 @@ fn all_matching_links(
     root_node
         .query_selector_all(cx, DOMString::from_static("a"))
         .map_err(|_| ErrorStatus::InvalidSelector)
-        .map(|nodes| matching_links(cx, &nodes, link_text, partial).collect())
+        .map(|nodes| matching_links(cx, &nodes, link_text, partial))
 }
 
 #[expect(unsafe_code)]
@@ -344,14 +349,14 @@ fn object_has_to_json_property(
     let mut found = false;
     if unsafe { JS_HasOwnProperty(cx, object, name.as_ptr(), &mut found) } && found {
         rooted!(&in(cx) let mut value = UndefinedValue());
-        let result = unsafe { JS_GetProperty(cx, object, name.as_ptr(), value.handle_mut()) };
+        let result = JS_GetProperty(cx, object, &name, value.handle_mut());
         if !result {
             throw_dom_exception(cx, global_scope, Error::JSFailed);
             false
         } else {
             result && unsafe { JS_TypeOfValue(cx, value.handle()) } == JSType::JSTYPE_FUNCTION
         }
-    } else if unsafe { JS_IsExceptionPending(cx) } {
+    } else if JS_IsExceptionPending(cx) {
         throw_dom_exception(cx, global_scope, Error::JSFailed);
         false
     } else {
@@ -365,15 +370,6 @@ fn is_arguments_object(object: HandleObject) -> bool {
     unsafe { IsArgumentsObject(object) }
 }
 
-#[derive(Clone, Eq, Hash, PartialEq)]
-struct HashableJSVal(u64);
-
-impl From<HandleValue<'_>> for HashableJSVal {
-    fn from(v: HandleValue<'_>) -> HashableJSVal {
-        HashableJSVal(v.get().asBits_)
-    }
-}
-
 /// <https://w3c.github.io/webdriver/#dfn-json-clone>
 pub(crate) fn jsval_to_webdriver(
     cx: &mut CurrentRealm,
@@ -381,7 +377,8 @@ pub(crate) fn jsval_to_webdriver(
     val: HandleValue,
 ) -> WebDriverJSResult {
     run_a_script::<DomTypeHolder, _, _>(cx, global_scope, |cx| {
-        let mut seen = HashSet::new();
+        // The values in `seen` are rooted, so they stay correct if a GC moves objects.
+        rooted_vec!(let mut seen);
         let result = jsval_to_webdriver_inner(cx, global_scope, val, &mut seen);
 
         if result.is_err() {
@@ -397,7 +394,7 @@ fn jsval_to_webdriver_inner(
     cx: &mut CurrentRealm,
     global_scope: &GlobalScope,
     val: HandleValue,
-    seen: &mut HashSet<HashableJSVal>,
+    seen: &mut RootedVec<'_, Box<Heap<JSVal>>>,
 ) -> WebDriverJSResult {
     if val.get().is_undefined() {
         Ok(JSValue::Undefined)
@@ -492,24 +489,25 @@ fn jsval_to_webdriver_inner(
     }
 }
 
-#[expect(unsafe_code)]
 /// <https://w3c.github.io/webdriver/#dfn-clone-an-object>
 fn clone_an_object(
     cx: &mut CurrentRealm,
     global_scope: &GlobalScope,
     val: HandleValue,
-    seen: &mut HashSet<HashableJSVal>,
+    seen: &mut RootedVec<'_, Box<Heap<JSVal>>>,
     object_handle: HandleObject,
 ) -> WebDriverJSResult {
-    let hashable = val.into();
     // Step 1. If value is in `seen`, return error with error code javascript error.
-    if seen.contains(&hashable) {
+    if seen
+        .iter()
+        .any(|seen_value| seen_value.get().asBits_ == val.get().asBits_)
+    {
         return Err(JavaScriptEvaluationError::SerializationError(
             JavaScriptEvaluationResultSerializationError::OtherJavaScriptError,
         ));
     }
     // Step 2. Append value to `seen`.
-    seen.insert(hashable.clone());
+    seen.push(Heap::boxed(val.get()));
 
     let return_val = if is_array_like::<crate::DomTypeHolder>(cx, val) ||
         is_arguments_object(object_handle)
@@ -560,8 +558,7 @@ fn clone_an_object(
         let mut result = HashMap::new();
 
         let mut ids = IdVector::new(cx);
-        let succeeded =
-            unsafe { GetPropertyKeys(cx, object_handle, JSITER_OWNONLY, ids.handle_mut()) };
+        let succeeded = GetPropertyKeys(cx, object_handle, JSITER_OWNONLY, ids.handle_mut());
         if !succeeded {
             return Err(JavaScriptEvaluationError::SerializationError(
                 JavaScriptEvaluationResultSerializationError::OtherJavaScriptError,
@@ -572,15 +569,13 @@ fn clone_an_object(
             rooted!(&in(cx) let mut desc = PropertyDescriptor::default());
 
             let mut is_none = false;
-            let succeeded = unsafe {
-                JS_GetOwnPropertyDescriptorById(
-                    cx,
-                    object_handle,
-                    id.handle(),
-                    desc.handle_mut(),
-                    &mut is_none,
-                )
-            };
+            let succeeded = JS_GetOwnPropertyDescriptorById(
+                cx,
+                object_handle,
+                id.handle(),
+                desc.handle_mut(),
+                &mut is_none,
+            );
             if !succeeded {
                 return Err(JavaScriptEvaluationError::SerializationError(
                     JavaScriptEvaluationResultSerializationError::OtherJavaScriptError,
@@ -588,9 +583,8 @@ fn clone_an_object(
             }
 
             rooted!(&in(cx) let mut property = UndefinedValue());
-            let succeeded = unsafe {
-                JS_GetPropertyById(cx, object_handle, id.handle(), property.handle_mut())
-            };
+            let succeeded =
+                JS_GetPropertyById(cx, object_handle, id.handle(), property.handle_mut());
             if !succeeded {
                 return Err(JavaScriptEvaluationError::SerializationError(
                     JavaScriptEvaluationResultSerializationError::OtherJavaScriptError,
@@ -612,7 +606,7 @@ fn clone_an_object(
         Ok(JSValue::Object(result))
     };
     // Step 5. Remove the last element of `seen`.
-    seen.remove(&hashable);
+    seen.pop();
     // Step 6. Return success with data `result`.
     return_val
 }
@@ -649,10 +643,10 @@ impl Callback for WebDriverExecuteScriptRejectionHandler {
 }
 
 pub(crate) fn handle_execute_script(
+    cx: &mut JSContext,
     window: Option<DomRoot<Window>>,
     eval: String,
     reply_sender: GenericSender<WebDriverJSResult>,
-    cx: &mut JSContext,
 ) {
     let Some(window) = window else {
         reply_sender
@@ -1189,12 +1183,13 @@ pub(crate) fn handle_get_element_shadow_root(
 
 impl Element {
     /// <https://w3c.github.io/webdriver/#dfn-keyboard-interactable>
-    fn is_keyboard_interactable(&self, no_gc: &NoGC) -> bool {
-        self.is_focusable_area(no_gc) || self.is::<HTMLBodyElement>() || self.is_document_element()
+    fn is_keyboard_interactable(&self, cx: &mut JSContext) -> bool {
+        self.is_focusable_area(cx) || self.is::<HTMLBodyElement>() || self.is_document_element()
     }
 }
 
 fn handle_send_keys_file(
+    cx: &mut JSContext,
     file_input: &HTMLInputElement,
     text: &str,
     reply_sender: GenericSender<Result<bool, ErrorStatus>>,
@@ -1236,7 +1231,7 @@ fn handle_send_keys_file(
     //
     // Do not reply to the response yet, as we are waiting for the files to arrive
     // asynchronously.
-    file_input.select_files_for_webdriver(files, reply_sender);
+    file_input.select_files_for_webdriver(cx, files, reply_sender);
 }
 
 /// We have verify previously that input element is not textual.
@@ -1319,7 +1314,7 @@ pub(crate) fn handle_will_send_keys(
 
         // Step 7.6. If element is not keyboard-interactable,
         // return ErrorStatus::ElementNotInteractable.
-        if !element.is_keyboard_interactable(cx.no_gc()) {
+        if !element.is_keyboard_interactable(cx) {
             let _ = reply.send(Err(ErrorStatus::ElementNotInteractable));
             return;
         }
@@ -1346,7 +1341,7 @@ pub(crate) fn handle_will_send_keys(
     if let Some(input_element) = input_element {
         // Step 8 (Handle file upload)
         if is_file_input {
-            handle_send_keys_file(input_element, &text, reply);
+            handle_send_keys_file(cx, input_element, &text, reply);
             return;
         }
 
@@ -1393,18 +1388,25 @@ pub(crate) fn handle_get_active_element(
 }
 
 pub(crate) fn handle_get_computed_role(
+    cx: &mut JSContext,
     documents: &DocumentCollection,
     pipeline: PipelineId,
     node_id: String,
     reply: GenericSender<Result<Option<String>, ErrorStatus>>,
 ) {
+    if !pref!(accessibility_enabled) {
+        return reply.send(Err(ErrorStatus::UnsupportedOperation)).unwrap();
+    }
     reply
         .send(
-            get_known_element(documents, pipeline, node_id)
-                // FIXME: Actually compute the role instead of using WAI-ARIA role.
-                // <https://github.com/servo/servo/issues/43734>
-                // The logic can then be shared with devtools accessibility inspector.
-                .map(|element| element.GetRole().map(String::from)),
+            get_known_element(documents, pipeline, node_id).map(|element| {
+                let document = element.upcast::<Node>().owner_doc();
+                let window = document.window();
+                window
+                    .layout()
+                    .set_accessibility_active(true, Epoch::default());
+                element.get_computed_role(cx).map(String::from)
+            }),
         )
         .unwrap();
 }
@@ -1463,7 +1465,7 @@ pub(crate) fn handle_get_cookies(
         .unwrap();
 }
 
-// https://w3c.github.io/webdriver/webdriver-spec.html#get-cookie
+/// <https://w3c.github.io/webdriver/webdriver-spec.html#get-cookie>
 pub(crate) fn handle_get_cookie(
     documents: &DocumentCollection,
     pipeline: PipelineId,
@@ -1494,7 +1496,7 @@ pub(crate) fn handle_get_cookie(
         .unwrap();
 }
 
-// https://w3c.github.io/webdriver/webdriver-spec.html#add-cookie
+/// <https://w3c.github.io/webdriver/webdriver-spec.html#add-cookie>
 pub(crate) fn handle_add_cookie(
     documents: &DocumentCollection,
     pipeline: PipelineId,
@@ -1545,7 +1547,7 @@ pub(crate) fn handle_add_cookie(
         .unwrap();
 }
 
-// https://w3c.github.io/webdriver/#delete-all-cookies
+/// <https://w3c.github.io/webdriver/#delete-all-cookies>
 pub(crate) fn handle_delete_cookies(
     documents: &DocumentCollection,
     pipeline: PipelineId,
@@ -1567,7 +1569,7 @@ pub(crate) fn handle_delete_cookies(
     reply.send(Ok(())).unwrap();
 }
 
-// https://w3c.github.io/webdriver/#delete-cookie
+/// <https://w3c.github.io/webdriver/#delete-cookie>
 pub(crate) fn handle_delete_cookie(
     documents: &DocumentCollection,
     pipeline: PipelineId,
@@ -1608,6 +1610,7 @@ pub(crate) fn handle_get_title(
 
 /// <https://w3c.github.io/webdriver/#dfn-calculate-the-absolute-position>
 fn calculate_absolute_position(
+    cx: &mut JSContext,
     documents: &DocumentCollection,
     pipeline: &PipelineId,
     rect: &DOMRect,
@@ -1626,8 +1629,8 @@ fn calculate_absolute_position(
     };
 
     // Step 3 - 5
-    let x = win.ScrollX() as f64 + rect.X();
-    let y = win.ScrollY() as f64 + rect.Y();
+    let x = win.ScrollX(cx) as f64 + rect.X();
+    let y = win.ScrollY(cx) as f64 + rect.Y();
 
     Ok((x, y))
 }
@@ -1647,7 +1650,7 @@ pub(crate) fn handle_get_rect(
                 // We pass the rect instead of element so we don't have to
                 // call `GetBoundingClientRect` twice.
                 let rect = element.GetBoundingClientRect(cx);
-                let (x, y) = calculate_absolute_position(documents, &pipeline, &rect)?;
+                let (x, y) = calculate_absolute_position(cx, documents, &pipeline, &rect)?;
 
                 // Step 6-7
                 Ok(Rect::new(
@@ -1683,6 +1686,7 @@ pub(crate) fn handle_scroll_and_get_bounding_client_rect(
 
 /// <https://w3c.github.io/webdriver/#dfn-get-element-text>
 pub(crate) fn handle_get_text(
+    cx: &mut JSContext,
     documents: &DocumentCollection,
     pipeline: PipelineId,
     node_id: String,
@@ -1693,7 +1697,7 @@ pub(crate) fn handle_get_text(
             get_known_element(documents, pipeline, node_id).map(|element| {
                 element
                     .downcast::<HTMLElement>()
-                    .map(|htmlelement| String::from(htmlelement.InnerText()))
+                    .map(|htmlelement| String::from(htmlelement.InnerText(cx)))
                     .unwrap_or_else(|| {
                         element
                             .upcast::<Node>()
@@ -1721,7 +1725,6 @@ pub(crate) fn handle_get_name(
 }
 
 pub(crate) fn handle_get_attribute(
-    cx: &mut JSContext,
     documents: &DocumentCollection,
     pipeline: PipelineId,
     node_id: String,
@@ -1732,14 +1735,14 @@ pub(crate) fn handle_get_attribute(
         .send(
             get_known_element(documents, pipeline, node_id).map(|element| {
                 if is_boolean_attribute(&name) {
-                    if element.HasAttribute(cx, DOMString::from(name)) {
+                    if element.HasAttribute(DOMString::from(name)) {
                         Some(String::from("true"))
                     } else {
                         None
                     }
                 } else {
                     element
-                        .GetAttribute(cx, DOMString::from(name))
+                        .GetAttribute(DOMString::from(name))
                         .map(String::from)
                 }
             }),
@@ -1748,12 +1751,12 @@ pub(crate) fn handle_get_attribute(
 }
 
 pub(crate) fn handle_get_property(
+    cx: &mut JSContext,
     documents: &DocumentCollection,
     pipeline: PipelineId,
     node_id: String,
     name: String,
     reply: GenericSender<Result<JSValue, ErrorStatus>>,
-    cx: &mut JSContext,
 ) {
     reply
         .send(
@@ -1829,7 +1832,13 @@ pub(crate) fn handle_get_url(
 /// <https://w3c.github.io/webdriver/#dfn-mutable-form-control-element>
 fn element_is_mutable_form_control(element: &Element) -> bool {
     if let Some(input_element) = element.downcast::<HTMLInputElement>() {
-        input_element.is_mutable() &&
+        // https://w3c.github.io/webdriver/#dfn-read-only
+        // > An element is to be considered read only if it is
+        // > an input element whose readonly attribute is set.
+        //
+        // That's why we don't use `is_mutable` here, since that also takes into
+        // account whether readonly applies, which webdriver should not consider.
+        !(input_element.ReadOnly() || input_element.is_form_element_disabled()) &&
             matches!(
                 *input_element.input_type(),
                 InputType::Text(_) |
@@ -1863,7 +1872,7 @@ fn clear_a_resettable_element(cx: &mut JSContext, element: &Element) -> Result<(
 
     // Step 1 - 2. if element is a candidate for constraint
     // validation and value is empty, abort steps.
-    if html_element.is_candidate_for_constraint_validation() {
+    if html_element.is_candidate_for_constraint_validation(cx.no_gc()) {
         if let Some(input_element) = element.downcast::<HTMLInputElement>() {
             if input_element.Value().is_empty() {
                 return Ok(());
@@ -1928,12 +1937,12 @@ pub(crate) fn handle_element_clear(
 
                 // Step 10. If element is not keyboard-interactable or not pointer-interactable,
                 // return error with error code element not interactable.
-                if !element.is_keyboard_interactable(cx.no_gc()) {
+                if !element.is_keyboard_interactable(cx) {
                     return Err(ErrorStatus::ElementNotInteractable);
                 }
 
                 let paint_tree = get_element_pointer_interactable_paint_tree(cx, &element);
-                if !is_element_in_view(&element, &paint_tree) {
+                if !is_element_in_view(cx, &element, &paint_tree) {
                     return Err(ErrorStatus::ElementNotInteractable);
                 }
 
@@ -1978,7 +1987,7 @@ fn get_container(element: &Element) -> Option<DomRoot<Element>> {
     Some(DomRoot::from_ref(element))
 }
 
-// https://w3c.github.io/webdriver/#element-click
+/// <https://w3c.github.io/webdriver/#element-click>
 pub(crate) fn handle_element_click(
     cx: &mut JSContext,
     documents: &DocumentCollection,
@@ -2009,7 +2018,7 @@ pub(crate) fn handle_element_click(
                 // return error with error code element not interactable.
                 let paint_tree = get_element_pointer_interactable_paint_tree(cx, &container);
 
-                if !is_element_in_view(&container, &paint_tree) {
+                if !is_element_in_view(cx, &container, &paint_tree) {
                     return Err(ErrorStatus::ElementNotInteractable);
                 }
 
@@ -2086,7 +2095,11 @@ pub(crate) fn handle_element_click(
 }
 
 /// <https://w3c.github.io/webdriver/#dfn-in-view>
-fn is_element_in_view(element: &Element, paint_tree: &[DomRoot<Element>]) -> bool {
+fn is_element_in_view(
+    cx: &mut JSContext,
+    element: &Element,
+    paint_tree: &[DomRoot<Element>],
+) -> bool {
     // An element is in view if it is a member of its own pointer-interactable paint tree,
     // given the pretense that its pointer events are not disabled.
     if !paint_tree.iter().any(|e| &**e == element) {
@@ -2097,7 +2110,7 @@ fn is_element_in_view(element: &Element, paint_tree: &[DomRoot<Element>]) -> boo
     // An element is said to have pointer events disabled
     // if the resolved value of its "pointer-events" style property is "none".
     element
-        .style()
+        .style(cx)
         .is_none_or(|style| style.get_inherited_ui().pointer_events != PointerEvents::None)
 }
 
@@ -2120,11 +2133,13 @@ fn get_element_pointer_interactable_paint_tree(
     get_element_in_view_center_point(cx, element).map_or(Vec::new(), |center_point| {
         if let Some(shadow_root) = element.containing_shadow_root() {
             shadow_root.ElementsFromPoint(
+                cx,
                 Finite::wrap(center_point.x as f64),
                 Finite::wrap(center_point.y as f64),
             )
         } else {
             element.owner_document().ElementsFromPoint(
+                cx,
                 Finite::wrap(center_point.x as f64),
                 Finite::wrap(center_point.y as f64),
             )
@@ -2184,32 +2199,11 @@ pub(crate) fn handle_is_selected(
         .unwrap();
 }
 
-pub(crate) fn handle_add_load_status_sender(
-    documents: &DocumentCollection,
-    pipeline: PipelineId,
-    reply: GenericSender<WebDriverLoadStatus>,
-) {
-    if let Some(document) = documents.find_document(pipeline) {
-        let window = document.window();
-        window.set_webdriver_load_status_sender(Some(reply));
-    }
-}
-
-pub(crate) fn handle_remove_load_status_sender(
-    documents: &DocumentCollection,
-    pipeline: PipelineId,
-) {
-    if let Some(document) = documents.find_document(pipeline) {
-        let window = document.window();
-        window.set_webdriver_load_status_sender(None);
-    }
-}
-
 /// <https://w3c.github.io/webdriver/#dfn-scrolls-into-view>
 fn scroll_into_view(cx: &mut JSContext, element: &Element) {
     // Check if element is already in view
     let paint_tree = get_element_pointer_interactable_paint_tree(cx, element);
-    if is_element_in_view(element, &paint_tree) {
+    if is_element_in_view(cx, element, &paint_tree) {
         return;
     }
 

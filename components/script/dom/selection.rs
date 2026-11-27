@@ -5,9 +5,11 @@
 use std::cell::{Cell, LazyCell};
 use std::cmp::Ordering;
 
+use atomic_refcell::{AtomicRef, AtomicRefCell};
 use bitflags::bitflags;
 use dom_struct::dom_struct;
 use js::context::{JSContext, NoGC};
+use layout_api::QueryMsg;
 use rustc_hash::{FxHashMap, FxHashSet};
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::ShadowRootBinding::ShadowRootMethods;
@@ -18,6 +20,7 @@ use servo_base::text::{
 };
 
 use crate::dom::abstractrange::bp_position;
+use crate::dom::bindings::cell::AtomicSafeBorrowMut;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::{GetRootNodeOptions, NodeMethods};
 use crate::dom::bindings::codegen::Bindings::RangeBinding::RangeMethods;
 use crate::dom::bindings::codegen::Bindings::SelectionBinding::{
@@ -33,13 +36,14 @@ use crate::dom::comparator::compare_dom_positions;
 use crate::dom::document::Document;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::iterators::{PrePostIteration, UnrootedFollowingFlatTreeNodesTraversal};
-use crate::dom::node::{Node, NodeTraits};
 use crate::dom::range::Range;
-use crate::dom::selection_range::{SelectionBoundary, SelectionRange};
+use crate::dom::selection_range::{RootedSelectionBoundary, SelectionBoundary, SelectionRange};
 use crate::dom::staticrange::StaticRange;
 use crate::dom::traversal::FlatTreeForSelectionNoGcTraversal;
-use crate::dom::types::ShadowRoot;
-use crate::dom::{CharacterData, FlatTreeParent, NodeDamage, NodeFlags, StartOrEnd};
+use crate::dom::types::{HTMLInputElement, HTMLTextAreaElement, ShadowRoot};
+use crate::dom::{
+    CharacterData, Element, FlatTreeParent, Node, NodeDamage, NodeFlags, NodeTraits, StartOrEnd,
+};
 
 /// Used value of [`user-select`](https://drafts.csswg.org/css-ui-4/#propdef-user-select):
 /// like the computed value but excludes `auto`.
@@ -72,7 +76,11 @@ pub(crate) struct Selection {
     ///
     /// * It is `None` if the selection is unrenderable.
     /// * Boundaries are in flat tree order.
-    visible_range: DomRefCell<Option<SelectionRange>>,
+    #[custom_trace]
+    visible_range: AtomicRefCell<Option<SelectionRange>>,
+    /// Whether or not a blinking caret needs to be rendered for this selection when it
+    /// is 0-length.
+    paints_caret: Cell<bool>,
     /// The [`Direction`] of this [`Selection`] which determines which endpoint of
     /// [`Self::range`] is the anchor and which is the focus.
     direction: Cell<Direction>,
@@ -91,6 +99,7 @@ impl Selection {
             range: Default::default(),
             live_range: MutNullableDom::new(None),
             visible_range: Default::default(),
+            paints_caret: Cell::new(false),
             direction: Cell::new(Direction::Directionless),
             has_scheduled_selectionchange_event: Cell::new(false),
             visible_selection_dirty: Cell::new(false),
@@ -320,8 +329,8 @@ impl Selection {
         })
     }
 
-    fn set_visible_range(&self, flat_tree_selection: Option<FlatTreeSelection>) {
-        *self.visible_range.borrow_mut() = flat_tree_selection.map(|selection| {
+    fn set_visible_range(&self, no_gc: &NoGC, flat_tree_selection: Option<FlatTreeSelection>) {
+        *self.visible_range.safe_borrow_mut(no_gc) = flat_tree_selection.map(|selection| {
             SelectionRange::new(
                 SelectionBoundary::new(&selection.start.container, selection.start.offset),
                 SelectionBoundary::new(&selection.end.container, selection.end.offset),
@@ -334,6 +343,13 @@ impl Selection {
             return;
         }
 
+        self.paints_caret.set(
+            self.range
+                .borrow()
+                .as_ref()
+                .is_some_and(|range| self.should_paint_caret(range, no_gc)),
+        );
+
         let previously_flagged_nodes = self
             .iter_nodes_with_overlaps_document_selection_flag(no_gc)
             .collect();
@@ -343,8 +359,32 @@ impl Selection {
             previously_flagged_nodes,
             flat_tree_selection.as_ref(),
             &self.document,
+            self.paints_caret.get(),
         );
-        self.set_visible_range(flat_tree_selection);
+        self.set_visible_range(no_gc, flat_tree_selection);
+    }
+
+    fn should_paint_caret(&self, range: &SelectionRange, no_gc: &NoGC) -> bool {
+        if let Some(shadow_root) = range.end.container.containing_shadow_root() {
+            let host = shadow_root.host_unrooted(no_gc);
+            if host.is::<HTMLInputElement>() || host.is::<HTMLTextAreaElement>() {
+                // This is the case where, if `selection_for_text_node` returns a selection
+                // it is a `TextInput` selection
+                return true;
+            }
+        }
+        // This is the case where, if `selection_for_text_node` returns a selection,
+        // it is a document selection.
+        servo_config::pref!(dom_exec_command_enabled) &&
+            range.collapsed() &&
+            self.document
+                .focus_handler()
+                .focused_area()
+                .element()
+                .is_some_and(|focused_element| {
+                    Some(focused_element.upcast::<Node>()) ==
+                        range.end.container.editing_host_of().as_deref()
+                })
     }
 
     /// <https://w3c.github.io/selection-api/#dfn-schedule-a-selectionchange-event>
@@ -484,13 +524,16 @@ impl Selection {
         self.visible_selection_dirty.set(true);
     }
 
-    pub(crate) fn composed_anchor_position(&self) -> Option<(DomRoot<Node>, u32)> {
+    pub(crate) fn composed_anchor_position(&self) -> Option<RootedSelectionBoundary> {
         let range = self.range.borrow();
         let range = range.as_ref()?;
-        Some(match self.direction.get() {
+        let (container, offset) = match self.direction.get() {
             Direction::Forwards => (range.start.container.as_rooted(), range.start.offset),
             _ => (range.end.container.as_rooted(), range.end.offset),
-        })
+        };
+        Some(RootedSelectionBoundary::new_with_utf16_offset(
+            container, offset,
+        ))
     }
 
     /// <https://w3c.github.io/selection-api/#dfn-anchor>
@@ -746,34 +789,43 @@ impl Selection {
     pub(crate) fn collapse_to_dom_position(
         &self,
         cx: &mut JSContext,
-        container: &Node,
-        offset: Utf32CodeUnitsOrNodeOffset,
+        boundary: &RootedSelectionBoundary,
     ) {
-        let _ = self.Collapse(
-            cx,
-            Some(container),
-            container.to_sibling_or_utf16_offset(offset),
-        );
+        let _ = self.Collapse(cx, Some(&boundary.container), boundary.offset);
     }
 
     pub(crate) fn collapse_or_extend_to_dom_position(
         &self,
         cx: &mut JSContext,
-        container: &Node,
-        offset: Utf32CodeUnitsOrNodeOffset,
+        boundary: &RootedSelectionBoundary,
     ) {
-        let offset = container.to_sibling_or_utf16_offset(offset);
-        let is_anchor =
-            self.composed_anchor_position()
-                .is_some_and(|(anchor_node, anchor_offset)| {
-                    &*anchor_node == container && anchor_offset == offset
-                });
+        let is_anchor = self
+            .composed_anchor_position()
+            .is_some_and(|anchor| anchor == *boundary);
 
         if self.range.borrow().is_none() || is_anchor {
-            let _ = self.Collapse(cx, Some(container), offset);
+            let _ = self.Collapse(cx, Some(&boundary.container), boundary.offset);
         } else {
-            let _ = self.Extend(cx, container, offset);
+            let _ = self.Extend(cx, &boundary.container, boundary.offset);
         }
+    }
+
+    /// Call [`Selection::SetBaseAndExtent`] with the given `anchor` and `focus`
+    /// arguments. Like `SetBaseAndExtent` the selection direction is determined by the
+    /// order of `anchor` and `focus` in the DOM.
+    pub(crate) fn set_anchor_and_focus(
+        &self,
+        cx: &mut JSContext,
+        anchor: &RootedSelectionBoundary,
+        focus: &RootedSelectionBoundary,
+    ) {
+        let _ = self.SetBaseAndExtent(
+            cx,
+            &anchor.container,
+            anchor.offset,
+            &focus.container,
+            focus.offset,
+        );
     }
 }
 
@@ -918,7 +970,9 @@ impl SelectionMethods<crate::DomTypeHolder> for Selection {
             self.set_range(no_gc, None);
             return Ok(());
         }
-        Err(Error::NotFound(None))
+        Err(Error::NotFound(Some(
+            "Range is not the selection's range".into(),
+        )))
     }
 
     /// <https://w3c.github.io/selection-api/#dom-selection-removeallranges>
@@ -1029,13 +1083,15 @@ impl SelectionMethods<crate::DomTypeHolder> for Selection {
         // Step 2. If node is a DocumentType, throw an InvalidNodeTypeError exception and
         // abort these steps.
         if node.is_doctype() {
-            return Err(Error::InvalidNodeType(None));
+            return Err(Error::InvalidNodeType(Some("Node is a doctype".into())));
         }
 
         // Step 3. The method must throw an IndexSizeError exception if offset is longer
         // than node's length and abort these steps.
         if offset > node.len() {
-            return Err(Error::IndexSize(None));
+            return Err(Error::IndexSize(Some(
+                "Offset is greater than the node's length".into(),
+            )));
         }
 
         // Step 4. If document associated with this is not a shadow-including inclusive
@@ -1078,7 +1134,7 @@ impl SelectionMethods<crate::DomTypeHolder> for Selection {
             .as_ref()
             .map(|range| (range.start.container.as_rooted(), range.start.offset))
         else {
-            return Err(Error::InvalidState(None));
+            return Err(Error::InvalidState(Some("Selection is empty".into())));
         };
         self.Collapse(cx, Some(&*start_container), start_offset)
     }
@@ -1094,7 +1150,7 @@ impl SelectionMethods<crate::DomTypeHolder> for Selection {
             .as_ref()
             .map(|range| (range.end.container.as_rooted(), range.end.offset))
         else {
-            return Err(Error::InvalidState(None));
+            return Err(Error::InvalidState(Some("Selection is empty".into())));
         };
         self.Collapse(cx, Some(&*end_container), end_offset)
     }
@@ -1110,26 +1166,28 @@ impl SelectionMethods<crate::DomTypeHolder> for Selection {
         // Step 2. If this is empty, throw an InvalidStateError exception and abort these steps.
         let range_borrow = self.range.borrow();
         let Some(range) = range_borrow.as_ref() else {
-            return Err(Error::InvalidState(None));
+            return Err(Error::InvalidState(Some("Selection is empty".into())));
         };
 
         // This isn't specified, but it appears to be implementation behavior of other
         // browsers. See w3c/selection-api#118.
         if node.is_doctype() {
-            return Err(Error::InvalidNodeType(None));
+            return Err(Error::InvalidNodeType(Some("Node is a doctype".into())));
         }
 
         // As with is_doctype, this is not explicit in the selection specification steps
         // here but implied by which exceptions are thrown in WPT tests.
         if offset > node.len() {
-            return Err(Error::IndexSize(None));
+            return Err(Error::IndexSize(Some(
+                "Offset is greater than the node's length".into(),
+            )));
         }
 
         // Step 3. Let oldAnchor and oldFocus be the this's anchor and focus, and let
         // newFocus be the boundary point (node, offset).
         //
         // Note: oldFocus is unused, so we do not set it here.
-        let (old_anchor_node, old_anchor_offset) = self
+        let old_anchor = self
             .composed_anchor_position()
             .expect("has range, therefore has anchor node");
 
@@ -1154,8 +1212,8 @@ impl SelectionMethods<crate::DomTypeHolder> for Selection {
             let is_old_anchor_before_or_equal = matches!(
                 compare_shadow_including_dom_positions(
                     cx.no_gc(),
-                    &old_anchor_node,
-                    old_anchor_offset,
+                    &old_anchor.container,
+                    old_anchor.offset,
                     node,
                     offset
                 ),
@@ -1167,7 +1225,7 @@ impl SelectionMethods<crate::DomTypeHolder> for Selection {
                 self.set_range(
                     cx.no_gc(),
                     Some(SelectionRange::new(
-                        SelectionBoundary::new(&old_anchor_node, old_anchor_offset),
+                        SelectionBoundary::new(&old_anchor.container, old_anchor.offset),
                         SelectionBoundary::new(node, offset),
                     )),
                 );
@@ -1179,7 +1237,7 @@ impl SelectionMethods<crate::DomTypeHolder> for Selection {
                     cx.no_gc(),
                     Some(SelectionRange::new(
                         SelectionBoundary::new(node, offset),
-                        SelectionBoundary::new(&old_anchor_node, old_anchor_offset),
+                        SelectionBoundary::new(&old_anchor.container, old_anchor.offset),
                     )),
                 );
                 direction = Direction::Backwards;
@@ -1208,14 +1266,16 @@ impl SelectionMethods<crate::DomTypeHolder> for Selection {
         // This isn't specified, but it appears to be implementation behavior of other
         // browsers. See w3c/selection-api#118.
         if anchor_node.is_doctype() || focus_node.is_doctype() {
-            return Err(Error::InvalidNodeType(None));
+            return Err(Error::InvalidNodeType(Some("Node is a doctype".into())));
         }
 
         // Step 1. If anchorOffset is longer than anchorNode's length or if focusOffset is
         // longer than focusNode's length, throw an IndexSizeError exception and abort
         // these steps.
         if anchor_offset > anchor_node.len() || focus_offset > focus_node.len() {
-            return Err(Error::IndexSize(None));
+            return Err(Error::IndexSize(Some(
+                "Offset is greater than the node's length".into(),
+            )));
         }
 
         // Step 2. If document associated with this is not a shadow-including inclusive
@@ -1281,7 +1341,7 @@ impl SelectionMethods<crate::DomTypeHolder> for Selection {
         // Step 1. If node is a DocumentType, throw an InvalidNodeTypeError exception and
         // abort these steps.
         if node.is_doctype() {
-            return Err(Error::InvalidNodeType(None));
+            return Err(Error::InvalidNodeType(Some("Node is a doctype".into())));
         }
 
         // Step 2. If node's root is not the document associated with this, abort these
@@ -1391,25 +1451,51 @@ impl SelectionMethods<crate::DomTypeHolder> for Selection {
 
     /// <https://w3c.github.io/selection-api/#dom-selection-stringifier>
     fn Stringifier(&self, cx: &mut JSContext) -> DOMString {
+        // Flush all layout before stringifying so that rendered text is up-to-date.
+        self.document
+            .window()
+            .layout_reflow(cx, QueryMsg::StyleQuery);
+
         // > The stringification must return the string, which is the concatenation of the
         // > rendered text if there is a range associated with this.
         // >
         // > If the selection is within a textarea or input element, it must return the
         // > selected substring in its value.
-        //
-        // TODO: This implementation should be examined in depth. Does rendered text take
-        // into account `display: none`. The case for textarea and input elements is
-        // completely unhandled here.
-        self.GetRangeAt(cx, 0)
-            .map(|range| range.Stringifier(cx.no_gc()))
-            .unwrap_or_default()
+        let Some(visible_selection) =
+            FlatTreeSelection::from_selection_if_renderable(cx.no_gc(), self)
+        else {
+            return DOMString::new();
+        };
+
+        let mut user_select_cache = Default::default();
+        let mut string = DOMString::new();
+        for node in visible_selection.traversal() {
+            let Some(character_data) = node.downcast::<CharacterData>() else {
+                continue;
+            };
+
+            if node.used_user_select(cx.no_gc(), &mut user_select_cache) == UsedUserSelect::None {
+                continue;
+            }
+
+            let range = visible_selection.range_for_character_data(character_data);
+            let Some(text) = character_data.rendered_text(range) else {
+                continue;
+            };
+            string.push_str(&text);
+        }
+
+        string
     }
 }
 
 impl<'dom> LayoutDom<'dom, Selection> {
-    #[expect(unsafe_code)]
-    pub(crate) fn range_for_layout(&self) -> &Option<SelectionRange> {
-        unsafe { self.unsafe_get().visible_range.borrow_for_layout() }
+    pub(crate) fn range_for_layout(&self) -> Option<AtomicRef<'dom, SelectionRange>> {
+        AtomicRef::filter_map(self.unsafe_get().visible_range.borrow(), Option::as_ref)
+    }
+
+    pub(crate) fn paints_caret_for_layout(&self) -> bool {
+        self.unsafe_get().paints_caret.get()
     }
 }
 
@@ -1476,6 +1562,21 @@ impl Node {
             offset.0
         }
     }
+
+    /// Get the `Utf32CodeUnitsOrNodeOffset` for `self` and the given UTF-16 offset if
+    /// `self` is `CharacterData` or else return the offset in the child list.
+    pub(crate) fn to_sibling_or_utf32_offset(&self, offset: u32) -> Utf32CodeUnitsOrNodeOffset {
+        Utf32CodeUnitsOrNodeOffset(
+            if let Some(character_data) = self.downcast::<CharacterData>() {
+                // TODO: ensure that each `CharacterData` holds no more than 4 GiB?
+                Utf16CodeUnits(offset)
+                    .to_utf32_code_units_in(&character_data.data())
+                    .0
+            } else {
+                offset
+            },
+        )
+    }
 }
 
 bitflags! {
@@ -1523,7 +1624,7 @@ fn project_into_shared_tree<'a>(
 /// Compare two shadow-including DOM positions by first projecting them into
 /// a shared root and then comparing the two positions. This function assumes
 /// that the two positions share a [`Document`].
-fn compare_shadow_including_dom_positions(
+pub(crate) fn compare_shadow_including_dom_positions(
     no_gc: &NoGC,
     container_a: &Node,
     offset_a: u32,
@@ -1614,6 +1715,10 @@ impl<'no_gc> FlatTreeSelection<'no_gc> {
         })
     }
 
+    fn is_collapsed(&self) -> bool {
+        self.start.container == self.end.container && self.start.offset == self.end.offset
+    }
+
     fn range_for_character_data(&self, character_data: &CharacterData) -> RangeAny<Utf32CodeUnits> {
         let text = character_data.data();
         let node: &Node = character_data.upcast();
@@ -1676,6 +1781,13 @@ impl<'no_gc> Iterator for VisibleSelectionTraversal<'no_gc> {
                     {
                         self.skip_subtree = true;
                     }
+
+                    if let Some(element) = node.downcast::<Element>() &&
+                        let Some(shadow_root) = element.shadow_root() &&
+                        shadow_root.is_user_agent_widget()
+                    {
+                        self.skip_subtree = true;
+                    }
                     return Some(node);
                 },
                 PrePostIteration::Leave(node) => {
@@ -1700,6 +1812,8 @@ struct VisibleSelectionFlagUpdate<'no_gc> {
     used_user_select_cache: FxHashMap<UnrootedDom<'no_gc, Node>, UsedUserSelect>,
     /// Whether or not this update requires a display list update.
     needs_new_display_list: bool,
+    /// Whether or not the caret needs to be painted for the visible selection.
+    paints_caret: bool,
 }
 
 impl<'no_gc> VisibleSelectionFlagUpdate<'no_gc> {
@@ -1708,12 +1822,14 @@ impl<'no_gc> VisibleSelectionFlagUpdate<'no_gc> {
         previously_flagged_nodes: FxHashSet<UnrootedDom<'no_gc, Node>>,
         flat_tree_selection: Option<&FlatTreeSelection<'_>>,
         document: &Document,
+        paints_caret: bool,
     ) {
         let mut update = Self {
             no_gc,
             previously_flagged_nodes,
             used_user_select_cache: Default::default(),
             needs_new_display_list: false,
+            paints_caret,
         };
 
         if let Some(flat_tree_selection) = flat_tree_selection {
@@ -1763,7 +1879,7 @@ impl<'no_gc> VisibleSelectionFlagUpdate<'no_gc> {
         character_data: &CharacterData,
         range: Option<RangeAny<Utf32CodeUnits>>,
     ) {
-        if character_data.set_text_run_selection(range) {
+        if character_data.set_text_run_selection(range, self.paints_caret) {
             self.needs_new_display_list = true;
         } else {
             // Note: This isn't just necessary when the `CharacterData` doesn't have a
@@ -1782,7 +1898,9 @@ impl<'no_gc> VisibleSelectionFlagUpdate<'no_gc> {
                 flat_tree_selection.range_for_character_data(character_data)
             });
             self.set_character_data_selection(character_data, range);
-        } else if node.set_element_selection(flat_tree_selection.is_some()) {
+        } else if node.set_element_selection(
+            flat_tree_selection.is_some_and(|selection| !selection.is_collapsed()),
+        ) {
             self.needs_new_display_list = true;
         }
     }

@@ -9,14 +9,17 @@
 #![deny(missing_docs)]
 #![deny(unsafe_code)]
 
+use std::cell::Cell;
 use std::fmt;
 
+use accesskit::ActionRequest;
 use bitflags::bitflags;
 use crossbeam_channel::RecvTimeoutError;
+#[cfg(feature = "devtools")]
 use devtools_traits::ScriptToDevtoolsControlMsg;
 use embedder_traits::user_contents::{UserContentManagerId, UserContents};
 use embedder_traits::{
-    EmbedderControlId, EmbedderControlResponse, FocusSequenceNumber, InputEventAndId,
+    EmbedderControlId, EmbedderControlResponse, FocusSequenceNumber, InputEvent, InputEventAndId,
     JavaScriptEvaluationId, MediaSessionActionType, MouseButton, PaintHitTestResult,
     ScriptToEmbedderChan, Theme, ViewportDetails, WebDriverScriptCommand,
 };
@@ -33,10 +36,12 @@ use profile_traits::mem;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use servo_base::Epoch;
-use servo_base::generic_channel::{GenericCallback, GenericReceiver, GenericSender};
+#[cfg(feature = "devtools")]
+use servo_base::generic_channel::GenericCallback;
+use servo_base::generic_channel::{GenericReceiver, GenericSender};
 use servo_base::id::{
     BrowsingContextId, HistoryStateId, LCPCandidateID, PipelineId, PipelineNamespaceId,
-    PipelineNamespaceRequest, ScriptEventLoopId, WebViewId,
+    PipelineNamespaceRequest, ScriptEventLoopId, ServiceWorkerId, WebViewId,
 };
 #[cfg(feature = "bluetooth")]
 use servo_bluetooth_traits::BluetoothRequest;
@@ -45,8 +50,8 @@ use servo_canvas_traits::webgl::WebGLPipeline;
 use servo_config::prefs::PrefValue;
 use servo_constellation_traits::{
     KeyboardScroll, LoadData, NavigationHistoryBehavior, PaintMetricEvent, RemoteFocusOperation,
-    ScriptToConstellationSender, ScrollStateUpdate, StructuredSerializedData, TargetSnapshotParams,
-    WindowSizeType,
+    ScriptToConstellationSender, ScrollStateUpdate, ServiceWorkerState, StructuredSerializedData,
+    TargetSnapshotParams, WindowSizeType,
 };
 use servo_url::{ImmutableOrigin, OriginSnapshot, ServoUrl};
 use storage_traits::StorageThreads;
@@ -59,9 +64,24 @@ use webgpu_traits::WebGPUMsg;
 use webrender_api::ImageKey;
 use webrender_api::units::DevicePixel;
 
+/// A representation of the `WebView` state that is kept in each `EventLoop`
+/// and in the `Constellation`.
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+pub struct WebViewState {
+    /// The [`WebViewId`] of this `WebView`.
+    pub id: WebViewId,
+    /// The platform [`Theme`] to use for this `WebView`.
+    pub theme: Cell<Theme>,
+    /// Whether or not the `WebView` has system focus. More than one `WebView` may have
+    /// system focus at one time.
+    pub has_system_focus: Cell<bool>,
+}
+
 /// The initial data required to create a new `Pipeline` attached to an existing `ScriptThread`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct NewPipelineInfo {
+    /// The [`WebViewState`] of the `WebView` that this pipeline belongs to.
+    pub webview_state: WebViewState,
     /// The ID of the parent pipeline and frame type, if any.
     /// If `None`, this is a root pipeline.
     pub parent_info: Option<PipelineId>,
@@ -69,8 +89,6 @@ pub struct NewPipelineInfo {
     pub new_pipeline_id: PipelineId,
     /// Id of the browsing context associated with this pipeline.
     pub browsing_context_id: BrowsingContextId,
-    /// Id of the top-level browsing context associated with this pipeline.
-    pub webview_id: WebViewId,
     /// Id of the opener, if any
     pub opener: Option<BrowsingContextId>,
     /// Network request data which will be initiated by the script thread.
@@ -79,8 +97,6 @@ pub struct NewPipelineInfo {
     pub viewport_details: ViewportDetails,
     /// The ID of the `UserContentManager` associated with this new pipeline's `WebView`.
     pub user_content_manager_id: Option<UserContentManagerId>,
-    /// The [`Theme`] of the new layout.
-    pub embedder_theme: Theme,
     /// A snapshot of the navigation parameters of the target of this navigation.
     pub target_snapshot_params: TargetSnapshotParams,
     /// Name of this iframe, if any
@@ -142,6 +158,15 @@ pub enum UpdatePipelineIdReason {
 /// now) `Layout`.
 #[derive(Deserialize, IntoStaticStr, Serialize)]
 pub enum ScriptThreadMessage {
+    /// Update the state of a service worker.
+    UpdateServiceWorkerState {
+        /// The identity of the service worker.
+        worker_id: ServiceWorkerId,
+        /// The new state of the service worker.
+        state: ServiceWorkerState,
+        /// The pipeline.
+        pipeline_id: PipelineId,
+    },
     /// Span a new `Pipeline` in this `ScriptThread` and start fetching the contents
     /// according to the provided `LoadData`. This will ultimately create a `Window`
     /// and all associated data structures such as `Layout` in the `ScriptThread`.
@@ -152,8 +177,8 @@ pub enum ScriptThreadMessage {
     StopDelayingLoadEventsMode(PipelineId),
     /// Window resized.  Sends a DOM event eventually, but first we combine events.
     Resize(PipelineId, ViewportDetails, WindowSizeType),
-    /// Theme changed.
-    ThemeChange(PipelineId, Theme),
+    /// Inform the ScriptThread that some aspect of the WebViewState has changed.
+    UpdateWebViewState(WebViewState),
     /// Notifies script that window has been resized but to not take immediate action.
     ResizeInactive(PipelineId, ViewportDetails),
     /// Window switched from fullscreen mode.
@@ -250,14 +275,18 @@ pub enum ScriptThreadMessage {
     /// that it should try to resolve `document.fonts.ready` because the font was the last one
     /// loading.
     WebFontLoadFinished(PipelineId, WebFontLoadEvent),
-    /// Cause a `load` event to be dispatched at the appropriate iframe element.
-    DispatchIFrameLoadEvent {
+    /// Notify a parent pipeline that one of its `<iframe>` children has finished loading,
+    /// either by completing or by being aborted. When completing this causes the `load` event
+    /// to be dispatched at the appropriate iframe element.
+    IFrameLoadFinished {
         /// The frame that has been marked as loaded.
         target: BrowsingContextId,
         /// The pipeline that contains a frame loading the target pipeline.
         parent: PipelineId,
         /// The pipeline that has completed loading.
         child: PipelineId,
+        /// Whether or not the load was finished by aborting.
+        aborted: bool,
     },
     /// Cause a `storage` event to be dispatched at the appropriate window.
     /// The strings are key, old value and new value.
@@ -270,6 +299,7 @@ pub enum ScriptThreadMessage {
         Option<String>,
     ),
     /// Report an error from a CSS parser for the given pipeline
+    #[cfg(feature = "devtools")]
     ReportCSSError(PipelineId, String, u32, u32, String),
     /// Reload the given page.
     Reload(PipelineId),
@@ -322,8 +352,13 @@ pub enum ScriptThreadMessage {
     /// may be split across multiple script threads, and the pipelines in a script thread may belong
     /// to multiple webviews. So the simplest approach is to activate it for one pipeline at a time.
     SetAccessibilityActive(PipelineId, bool, Epoch),
+    /// Forward the given [`accesskit::ActionRequest`] to the given pipeline.
+    ForwardAccessibilityAction(PipelineId, ActionRequest),
     /// Force a garbage collection in this script thread.
     TriggerGarbageCollection,
+    /// Inform the `ScriptThread` that the embedder has indicated that the network has gone
+    /// online or offline.
+    SetNetworkOnlineState(bool),
 }
 
 impl fmt::Debug for ScriptThreadMessage {
@@ -397,7 +432,7 @@ impl TryFrom<MouseButton> for MouseButtons {
 }
 
 /// Input events from the embedder that are sent via the `Constellation`` to the `ScriptThread`.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct ConstellationInputEvent {
     /// The hit test result of this input event, if any.
     pub hit_test_result: Option<PaintHitTestResult>,
@@ -419,6 +454,15 @@ impl ConstellationInputEvent {
     /// Returns whether `pressed_mouse_buttons` includes the auxiliary (middle) button
     pub fn auxiliary_button_is_pressed(&self) -> bool {
         self.pressed_mouse_buttons.contains(MouseButtons::Auxiliary)
+    }
+
+    /// Returns whether this is a compatibility mouse event synthesized for a touch.
+    pub fn is_compatibility_event_for_touch(&self) -> bool {
+        match self.event.event {
+            InputEvent::MouseMove(ref event) => event.is_compatibility_event_for_touch,
+            InputEvent::MouseButton(ref event) => event.is_compatibility_event_for_touch,
+            _ => false,
+        }
     }
 }
 
@@ -456,6 +500,7 @@ pub struct InitialScriptState {
     /// A channel to the memory profiler thread.
     pub memory_profiler_sender: mem::ProfilerChan,
     /// A channel to the developer tools, if applicable.
+    #[cfg(feature = "devtools")]
     pub devtools_server_sender: Option<GenericCallback<ScriptToDevtoolsControlMsg>>,
     /// The ID of the pipeline namespace for this script thread.
     pub pipeline_namespace_id: PipelineNamespaceId,
@@ -472,6 +517,8 @@ pub struct InitialScriptState {
     pub privileged_urls: Vec<ServoUrl>,
     /// A copy of constellation's `UserContentManagerId` to `UserContents` map.
     pub user_contents_for_manager_id: FxHashMap<UserContentManagerId, UserContents>,
+    /// Whether or not the embedder has indicated that networking is online.
+    pub online: bool,
 }
 
 /// Errors from executing a paint worklet

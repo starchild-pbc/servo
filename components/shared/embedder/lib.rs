@@ -9,6 +9,7 @@
 //! is probably a better fit for the `servo_constellation_traits` crate.
 
 pub mod embedder_controls;
+pub mod geolocation;
 pub mod input_events;
 pub mod resources;
 pub mod user_contents;
@@ -24,7 +25,7 @@ use std::sync::Arc;
 use accesskit::TreeUpdate;
 use content_security_policy::Destination;
 use crossbeam_channel::Sender;
-use euclid::{Box2D, Point2D, Scale, Size2D, Vector2D};
+use euclid::{Box2D, Point2D, Rect, Scale, Size2D, Vector2D};
 use http::{HeaderMap, Method, StatusCode};
 use log::warn;
 use malloc_size_of::malloc_size_of_is_0;
@@ -45,11 +46,12 @@ use url::Url;
 use uuid::Uuid;
 use webrender_api::ExternalScrollId;
 use webrender_api::units::{
-    DeviceIntPoint, DeviceIntRect, DeviceIntSize, DevicePixel, DevicePoint, DeviceRect,
+    Au, DeviceIntPoint, DeviceIntRect, DeviceIntSize, DevicePixel, DevicePoint, DeviceRect,
     DeviceVector2D, LayoutPoint, LayoutRect, LayoutSize, LayoutVector2D,
 };
 
 pub use crate::embedder_controls::*;
+pub use crate::geolocation::*;
 pub use crate::input_events::*;
 use crate::user_contents::UserContentManagerId;
 pub use crate::webdriver::*;
@@ -429,7 +431,7 @@ impl Image {
 }
 
 /// The severity level of a message logged by page content.
-#[derive(Clone, Debug, Deserialize, Serialize, MallocSizeOf)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, MallocSizeOf)]
 #[serde(rename_all = "lowercase")]
 pub enum ConsoleLogLevel {
     Log,
@@ -439,6 +441,7 @@ pub enum ConsoleLogLevel {
     Error,
     Trace,
     Dir,
+    Table,
 }
 
 impl From<ConsoleLogLevel> for log::Level {
@@ -451,8 +454,15 @@ impl From<ConsoleLogLevel> for log::Level {
             ConsoleLogLevel::Error => log::Level::Error,
             ConsoleLogLevel::Trace => log::Level::Trace,
             ConsoleLogLevel::Dir => log::Level::Info,
+            ConsoleLogLevel::Table => log::Level::Info,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+pub struct AccessibilityTransformBinding {
+    pub id: std::num::NonZeroU32,
+    pub origin: [f64; 2],
 }
 
 /// Information about a single Bluetooth device.
@@ -462,6 +472,14 @@ pub struct BluetoothDeviceDescription {
     pub address: String,
     /// A human-readable name for this device.
     pub name: String,
+}
+
+/// A rectangle in a pipeline in CSS pixels. This is in the viewport coordinates of the pipeline,
+/// which means that it does not take into account nested frames or the transforms applied to them.
+#[derive(Deserialize, Serialize)]
+pub struct PipelineRect {
+    pub rect: Rect<Au, CSSPixel>,
+    pub pipeline_id: PipelineId,
 }
 
 /// Messages towards the embedder.
@@ -495,8 +513,9 @@ pub enum EmbedderMsg {
     SetClipboardText(WebViewId, String),
     /// Changes the cursor.
     SetCursor(WebViewId, Cursor),
-    /// A favicon was detected
-    NewFavicon(WebViewId, Image),
+    /// Inform the embedder that a new favicon was set for the current top-level frame. In the case
+    /// that there is no favicon, `None` is sent.
+    SetFavicon(WebViewId, Option<Image>),
     /// Get the device independent window rectangle.
     GetWindowRect(WebViewId, GenericSender<DeviceIndependentIntRect>),
     /// Get the device independent screen size and available size.
@@ -513,10 +532,23 @@ pub enum EmbedderMsg {
     ),
     /// Open interface to request permission specified by prompt.
     PromptPermission(WebViewId, PermissionFeature, GenericSender<AllowOrDeny>),
-    /// Async permission request for screen wake lock. The callback is invoked
-    /// with the user's decision, which resolves or rejects the pending promise
-    /// without blocking the script thread.
-    RequestWakeLockPermission(WebViewId, GenericCallback<AllowOrDeny>, WakeLockType),
+    /// Request permission without blocking the script thread. The callback is invoked with the user's
+    /// decision once it is known.
+    RequestPermission(WebViewId, PermissionFeature, GenericCallback<AllowOrDeny>),
+    /// Request a single geographic position fix. The callback is invoked exactly once.
+    RequestGeolocationPosition(
+        WebViewId,
+        GeolocationRequestOptions,
+        GenericCallback<GeolocationResult>,
+    ),
+    /// Begin delivering continuous position updates for the given watch.
+    StartGeolocationWatch(
+        GeolocationWatchId,
+        GeolocationRequestOptions,
+        GenericCallback<GeolocationResult>,
+    ),
+    /// Stop delivering updates for a watch started by [`EmbedderMsg::StartGeolocationWatch`].
+    StopGeolocationWatch(GeolocationWatchId),
     /// Report the status of Devtools Server with a token that can be used to bypass the permission prompt.
     OnDevtoolsStarted(Result<u16, ()>, String),
     /// Ask the user to allow a devtools client to connect.
@@ -538,14 +570,19 @@ pub enum EmbedderMsg {
     /// <https://developer.mozilla.org/en-US/docs/Web/API/Console_API>
     ShowConsoleApiMessage(Option<WebViewId>, ConsoleLogLevel, String),
     /// Request to the embedder to display a user interace control.
-    ShowEmbedderControl(EmbedderControlId, DeviceIntRect, EmbedderControlRequest),
+    ShowEmbedderControl(EmbedderControlId, PipelineRect, EmbedderControlRequest),
     /// Request to the embedder to hide a user interface control.
     HideEmbedderControl(EmbedderControlId),
     /// Inform the embedding layer that a particular `InputEvent` was handled by Servo
     /// and the embedder can continue processing it, if necessary.
     InputEventsHandled(WebViewId, Vec<InputEventOutcome>),
     /// Send the embedder an accessibility tree update.
-    AccessibilityTreeUpdate(WebViewId, TreeUpdate, Epoch),
+    AccessibilityTreeUpdate(
+        WebViewId,
+        TreeUpdate,
+        Vec<(accesskit::NodeId, AccessibilityTransformBinding)>,
+        Epoch,
+    ),
 }
 
 impl Debug for EmbedderMsg {
@@ -684,9 +721,9 @@ pub struct WebResourceRequest {
         serialize_with = "::hyper_serde::serialize"
     )]
     pub headers: HeaderMap,
-    pub url: Url,
+    pub url: ServoUrl,
     pub destination: Destination,
-    pub referrer_url: Option<Url>,
+    pub referrer_url: Option<ServoUrl>,
     pub is_for_main_frame: bool,
     pub is_redirect: bool,
 }
@@ -714,13 +751,11 @@ pub struct WebResourceResponse {
         deserialize_with = "::hyper_serde::deserialize",
         serialize_with = "::hyper_serde::serialize"
     )]
-    #[ignore_malloc_size_of = "Defined in hyper"]
     pub headers: HeaderMap,
     #[serde(
         deserialize_with = "::hyper_serde::deserialize",
         serialize_with = "::hyper_serde::serialize"
     )]
-    #[ignore_malloc_size_of = "Defined in hyper"]
     pub status_code: StatusCode,
     pub status_message: Vec<u8>,
 }
@@ -811,6 +846,9 @@ pub enum LoadStatus {
     /// `document.readyState` == `complete`.
     /// See <https://developer.mozilla.org/en-US/docs/Web/API/Document/readyState>
     Complete,
+    /// The current load was stopped, either by the embedder or by script on the page
+    /// (for instance, by calling `window.stop()`).
+    Stopped,
 }
 
 /// Data that could be used to display a desktop notification to the end user
@@ -929,7 +967,7 @@ impl UntrustedNodeAddress {
 }
 
 /// The result of a hit test in `Paint`.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct PaintHitTestResult {
     /// The pipeline id of the resulting item.
     pub pipeline_id: PipelineId,

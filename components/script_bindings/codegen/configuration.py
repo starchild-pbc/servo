@@ -8,30 +8,68 @@ from __future__ import annotations
 
 import functools
 import os
+from collections.abc import Iterable
+from enum import Enum
 from typing import Any, TypeVar
 
 from WebIDL import (
-    IDLExternalInterface,
-    IDLSequenceType,
-    IDLWrapperType,
-    WebIDLError,
+    IDLAttribute,
+    IDLCallback,
+    IDLConstructor,
+    IDLDictionary,
     IDLEnum,
+    IDLExternalInterface,
+    IDLInterfaceMember,
+    IDLInterfaceOrNamespace,
+    IDLMethod,
     IDLObject,
     IDLObjectWithIdentifier,
+    IDLSequenceType,
     IDLType,
     IDLTypedef,
-    IDLInterfaceOrNamespace,
-    IDLDictionary,
-    IDLCallback,
-    IDLAttribute,
-    IDLMethod,
-    IDLInterfaceMember,
+    IDLWrapperType,
+    WebIDLError,
 )
+
+EVENT_HANDLER_CALLBACKS = {
+    "EventHandlerNonNull",
+    "OnErrorEventHandlerNonNull",
+    "OnBeforeUnloadEventHandlerNonNull",
+}
+
 
 TargetType = TypeVar('TargetType')
 def assert_type(object: Any, cls: type[TargetType]) -> TargetType:
     assert isinstance(object, cls)
     return object
+
+
+class Context(Enum):
+    NoContext = 0
+    NoGC = 1
+    CxNoGC = 2
+    Cx = 3
+    CurrentRealm = 4
+
+    def argument(self) -> Iterable[tuple[str, str]]:
+        match self:
+            case Context.CurrentRealm:
+                yield "realm", "&mut CurrentRealm"
+            case Context.Cx:
+                yield "cx", "&mut JSContext"
+            case Context.CxNoGC:
+                yield "cx", "&JSContext"
+            case Context.NoGC:
+                yield "cx", "&NoGC"
+            case Context.NoContext:
+                pass
+
+
+class MethodType(Enum):
+    Normal = 0
+    Setter = 1
+    Getter = 2
+
 
 FilterItemsType = TypeVar('FilterItemsType', bound=IDLObjectWithIdentifier)
 class Configuration:
@@ -59,7 +97,6 @@ class Configuration:
         self.enumConfig = glbl['Enums']
         self.dictConfig = glbl['Dictionaries']
         self.unionConfig = glbl['Unions']
-        self.callbackConfig = glbl['Callbacks']
         self.sub_crates = glbl['SubCrates']
 
         # Build descriptors for all the interfaces we have in the parse data.
@@ -180,9 +217,6 @@ class Configuration:
     def getCallbacks(self, webIDLFile: str = "") -> list[IDLCallback]:
         return self._filterForFile(self.callbacks, webIDLFile=webIDLFile)
 
-    def getCallbackConfig(self, name: str) -> dict[str, Any]:
-        return self.callbackConfig.get(name, {})
-
     def getDescriptor(self, interfaceName: str) -> Descriptor:
         """
         Gets the appropriate descriptor for the given interface name.
@@ -221,12 +255,6 @@ class DescriptorProvider:
         context of the current descriptor.
         """
         return self.config.getDescriptor(interfaceName)
-
-    def callbackUsesRc(self, callbackIdentifier: str) -> bool:
-        return self.config.getCallbackConfig(callbackIdentifier).get('rc', False)
-
-    def callbackUsesRcPromise(self, callbackIdentifier: str) -> bool:
-        return self.config.getCallbackConfig(callbackIdentifier).get('useRcPromise', False)
 
 def MemberIsLegacyUnforgeable(member: IDLAttribute | IDLMethod, descriptor: Descriptor) -> bool:
     return ((member.isAttr() or member.isMethod())
@@ -284,7 +312,7 @@ class Descriptor(DescriptorProvider):
         elif self.interface.isCallback():
             ty = 'crate::codegen::GenericBindings::%sBinding::%s' % (ifaceName, ifaceName)
             pathDefault = ty
-            self.returnType = "Rc<%s<D>>" % ty
+            self.returnType = "RootedCallback<%s<D>>" % ty
             self.argumentType = "???"
             self.nativeType = ty
         else:
@@ -324,8 +352,6 @@ class Descriptor(DescriptorProvider):
         self.weakReferenceable = desc.get('weakReferenceable', False)
         self.useSystemCompartment = desc.get('useSystemCompartment', False)
         self.allowDropImpl = desc.get('allowDropImpl', False)
-        self.useRcPromise = desc.get('useRcPromise', False)
-        self.useRcCallback = self.interface.isCallback() and desc.get('useRcCallback', False)
 
         # If we're concrete, we need to crawl our ancestor interfaces and mark
         # them as having a concrete descendant.
@@ -458,6 +484,28 @@ class Descriptor(DescriptorProvider):
             self._internalNames.setdefault(member.identifier.name,
                                            member.identifier.name.replace('-', '_'))
 
+    def contextForMember(self, member: IDLInterfaceMember, nativeName: str, methodType: MethodType) -> Context:
+        if nativeName in self.realmMethods:
+            return Context.CurrentRealm
+
+        if methodType == MethodType.Setter and self.implicitCxSetters:
+            return Context.Cx
+        if isinstance(member, IDLAttribute) and isEventHandlerCallback(member):
+            return Context.Cx
+        if self.interface.isIteratorInterface():
+            return Context.Cx
+
+        if nativeName in self.cxMethods:
+            return Context.Cx
+        if nativeName in self.cx_no_gcMethods:
+            return Context.CxNoGC
+        if nativeName in self.no_gcMethods:
+            return Context.NoGC
+        if isinstance(member, IDLConstructor):
+            return Context.Cx
+
+        return Context.NoContext
+
     def maybeGetSuperModule(self) -> str | None:
         """
         Returns name of super module if self is part of it
@@ -484,7 +532,7 @@ class Descriptor(DescriptorProvider):
     def supportsNamedProperties(self) -> bool:
         return self.operations['NamedGetter'] is not None
 
-    def getExtendedAttributes(self, member: IDLInterfaceMember, getter: bool = False, setter: bool = False) -> list[str]:
+    def getExtendedAttributes(self, member: IDLInterfaceMember, methodType: MethodType = MethodType.Normal) -> list[str]:
         def maybeAppendInfallibleToAttrs(attrs: list[str], throws: bool | None) -> None:
             if throws is None:
                 attrs.append("infallible")
@@ -501,12 +549,12 @@ class Descriptor(DescriptorProvider):
             return attrs
 
         assert member.isAttr()
-        assert bool(getter) != bool(setter)
-        key = 'getterOnly' if getter else 'setterOnly'
+        assert methodType != MethodType.Normal
+        key = 'getterOnly' if methodType == MethodType.Getter else 'setterOnly'
         attrs = self.extendedAttributes['all'].get(name, []) + self.extendedAttributes[key].get(name, [])
         throws = member.getExtendedAttribute("Throws")
         if throws is None:
-            throwsAttr = "GetterThrows" if getter else "SetterThrows"
+            throwsAttr = "GetterThrows" if methodType == MethodType.Getter else "SetterThrows"
             throws = member.getExtendedAttribute(throwsAttr)
         maybeAppendInfallibleToAttrs(attrs, throws)
         return attrs
@@ -637,3 +685,13 @@ def iteratorNativeType(descriptor: Descriptor, infer: bool = False) -> str:
     if iterableDecl.isSetlike() or iterableDecl.isMaplike():
         res = f"crate::iterable::{res}"
     return res
+
+
+def isEventHandlerCallback(member: IDLAttribute) -> bool:
+    if not member.isAttr():
+        return False
+    if not member.type.isCallback():
+        return False
+    # pyrefly: ignore  # missing-attribute
+    callback = member.type.unroll().callback
+    return callback.identifier.name in EVENT_HANDLER_CALLBACKS

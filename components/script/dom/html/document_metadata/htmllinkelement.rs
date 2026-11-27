@@ -7,30 +7,24 @@ use std::cell::Cell;
 use std::default::Default;
 use std::str::FromStr;
 
-use bytes::{Bytes, BytesMut};
+use bytes::BytesMut;
 use dom_struct::dom_struct;
 use html5ever::{LocalName, Prefix, local_name};
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
 use net_traits::image_cache::{
-    Image, ImageCache, ImageCacheResponseCallback, ImageCacheResult, ImageLoadListener,
-    ImageOrMetadataAvailable, ImageResponse, PendingImageId,
+    ImageCacheResponseCallback, ImageCacheResult, ImageLoadListener, ImageOrMetadataAvailable,
+    ImageResponse, PendingImageId,
 };
-use net_traits::request::{Destination, Initiator, ParserMetadata, RequestBuilder, RequestId};
-use net_traits::{
-    FetchMetadata, FetchResponseMsg, NetworkError, ReferrerPolicy, ResourceFetchTiming,
-};
-use pixels::PixelFormat;
+use net_traits::request::{Destination, Initiator, ParserMetadata, RequestBuilder};
+use net_traits::{NetworkError, ReferrerPolicy};
 use script_bindings::cell::DomRefCell;
 use script_bindings::root::Dom;
 use servo_arc::Arc;
-use servo_base::generic_channel::GenericSharedMemory;
-use servo_url::ServoUrl;
 use style::attr::AttrValue;
 use style::media_queries::MediaList as StyleMediaList;
 use style::stylesheets::Stylesheet;
 use stylo_atoms::Atom;
-use webrender_api::units::DeviceIntSize;
 
 use crate::css::stylesheet_loader::{
     ElementStylesheetLoader, StylesheetContextSource, StylesheetOwner,
@@ -42,10 +36,10 @@ use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::bindings::str::{DOMString, USVString};
-use crate::dom::csp::{GlobalCspReporting, Violation};
 use crate::dom::css::cssstylesheet::CSSStyleSheet;
 use crate::dom::css::stylesheet::StyleSheet as DOMStyleSheet;
 use crate::dom::document::Document;
+use crate::dom::document::favicon::FaviconFetchContext;
 use crate::dom::documentorshadowroot::StylesheetSource;
 use crate::dom::domtokenlist::DOMTokenList;
 use crate::dom::element::attributes::storage::AttrRef;
@@ -62,13 +56,10 @@ use crate::dom::html::links::relations::LinkRelations;
 use crate::dom::medialist::MediaList;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{BindContext, Node, NodeTraits, UnbindContext};
-use crate::dom::performance::performanceresourcetiming::InitiatorType;
 use crate::dom::srcset::SourceSet;
-use crate::dom::types::{EventTarget, GlobalScope};
-use crate::fetch::network_listener::{
-    FetchResponseListener, ResourceTimingListener, submit_timing,
-};
-use crate::modules::script_module::{ScriptFetchOptions, fetch_a_modulepreload_module};
+use crate::dom::types::EventTarget;
+use crate::scripting::fetching_options::ScriptFetchOptions;
+use crate::scripting::script_module::fetch_a_modulepreload_module;
 use crate::url::ensure_blob_referenced_by_url_is_kept_alive;
 
 #[derive(Clone, Copy, JSTraceable, MallocSizeOf, PartialEq)]
@@ -173,7 +164,7 @@ impl HTMLLinkElement {
 
     #[cfg_attr(crown, expect(crown::unrooted_must_root))]
     fn remove_stylesheet(&self, no_gc: &NoGC) {
-        if let Some(stylesheet) = self.stylesheet.borrow_mut().take() {
+        if let Some(stylesheet) = self.stylesheet.safe_borrow_mut(no_gc).take() {
             let owner = self.stylesheet_list_owner();
             owner.remove_stylesheet(
                 StylesheetSource::Element(Dom::from_ref(self.upcast())),
@@ -189,7 +180,11 @@ impl HTMLLinkElement {
     #[cfg_attr(crown, expect(crown::unrooted_must_root))]
     pub(crate) fn set_stylesheet(&self, no_gc: &NoGC, new_stylesheet: Arc<Stylesheet>) {
         let owner = self.stylesheet_list_owner();
-        if let Some(old_stylesheet) = self.stylesheet.borrow_mut().replace(new_stylesheet.clone()) {
+        if let Some(old_stylesheet) = self
+            .stylesheet
+            .safe_borrow_mut(no_gc)
+            .replace(new_stylesheet.clone())
+        {
             owner.remove_stylesheet(
                 StylesheetSource::Element(Dom::from_ref(self.upcast())),
                 &old_stylesheet,
@@ -214,7 +209,6 @@ impl HTMLLinkElement {
                     Some(self.upcast::<Element>()),
                     DOMString::from_static("text/css"),
                     Some(self.Href().into()),
-                    None, // todo handle title
                     sheet,
                     None, // constructor_document
                 )
@@ -287,7 +281,7 @@ impl VirtualMethods for HTMLLinkElement {
         // For stylesheets, we should only refetch when the actual attribute value
         // has been changed.
         if self.relations.get().contains(LinkRelations::STYLESHEET) &&
-            let AttributeMutation::Set(Some(previous_value), _) = mutation &&
+            let AttributeMutation::Set(Some(previous_value)) = mutation &&
             **previous_value == **attr.value()
         {
             return;
@@ -305,6 +299,10 @@ impl VirtualMethods for HTMLLinkElement {
 
                 if self.relations.get().contains(LinkRelations::MODULE_PRELOAD) {
                     self.fetch_and_process_modulepreload(cx);
+                }
+
+                if self.relations.get().contains(LinkRelations::ICON) {
+                    self.owner_document().set_ever_had_favicon_link(true);
                 }
             },
             local_name!("href") => {
@@ -338,7 +336,7 @@ impl VirtualMethods for HTMLLinkElement {
                 // When the href attribute of the link element of an external resource link
                 // that is already browsing-context connected is changed.
                 if self.relations.get().contains(LinkRelations::PRELOAD) {
-                    self.handle_preload_url();
+                    self.handle_preload_url(cx.no_gc());
                 }
 
                 // https://html.spec.whatwg.org/multipage/#link-type-modulepreload
@@ -348,8 +346,8 @@ impl VirtualMethods for HTMLLinkElement {
             },
             local_name!("imagesrcset") => {
                 self.source_set
-                    .borrow_mut()
-                    .update_source_set(self.upcast::<Element>());
+                    .safe_borrow_mut(cx.no_gc())
+                    .update_source_set(cx.no_gc(), self.upcast::<Element>());
             },
             local_name!("imagesizes") => {
                 if self
@@ -357,8 +355,8 @@ impl VirtualMethods for HTMLLinkElement {
                     .has_attribute(&local_name!("imagesrcset"))
                 {
                     self.source_set
-                        .borrow_mut()
-                        .update_source_set(self.upcast::<Element>());
+                        .safe_borrow_mut(cx.no_gc())
+                        .update_source_set(cx.no_gc(), self.upcast::<Element>());
                 }
             },
             local_name!("sizes") if self.relations.get().contains(LinkRelations::ICON) => {
@@ -384,9 +382,9 @@ impl VirtualMethods for HTMLLinkElement {
                 // When the as attribute of the link element of an external resource link
                 // that is already browsing-context connected is changed.
                 if self.relations.get().contains(LinkRelations::PRELOAD) &&
-                    let AttributeMutation::Set(Some(_), _) = mutation
+                    let AttributeMutation::Set(Some(_)) = mutation
                 {
-                    self.handle_preload_url();
+                    self.handle_preload_url(cx.no_gc());
                 }
             },
             local_name!("type") => {
@@ -409,7 +407,7 @@ impl VirtualMethods for HTMLLinkElement {
                 if self.relations.get().contains(LinkRelations::PRELOAD) &&
                     !self.previous_type_matched.get()
                 {
-                    self.handle_preload_url();
+                    self.handle_preload_url(cx.no_gc());
                 }
             },
             local_name!("media") => {
@@ -421,20 +419,20 @@ impl VirtualMethods for HTMLLinkElement {
                     !self.previous_media_environment_matched.get()
                 {
                     match mutation {
-                        AttributeMutation::Removed | AttributeMutation::Set(Some(_), _) => {
-                            self.handle_preload_url()
+                        AttributeMutation::Removed | AttributeMutation::Set(Some(_)) => {
+                            self.handle_preload_url(cx.no_gc())
                         },
                         _ => {},
                     };
                 } else if self.relations.get().contains(LinkRelations::STYLESHEET) &&
-                    let Some(ref stylesheet) = *self.stylesheet.borrow_mut()
+                    let Some(ref stylesheet) = *self.stylesheet.safe_borrow_mut(cx.no_gc())
                 {
                     let document = self.owner_document();
                     let shared_lock = document.style_shared_author_lock().clone();
                     let mut guard = shared_lock.write();
                     let media = stylesheet.media.write_with(&mut guard);
                     match mutation {
-                        AttributeMutation::Set(..) => {
+                        AttributeMutation::Set(_) => {
                             *media = MediaList::parse_media_list(&attr.value(), document.window())
                         },
                         AttributeMutation::Removed => *media = StyleMediaList::empty(),
@@ -469,6 +467,10 @@ impl VirtualMethods for HTMLLinkElement {
         let element = self.upcast::<Element>();
         let href = element.get_attribute_string_value(&local_name!("href"));
 
+        if context.tree_connected && self.relations.get().contains(LinkRelations::ICON) {
+            self.owner_document().set_ever_had_favicon_link(true);
+        }
+
         if context.tree_connected &&
             (href.as_ref().is_some_and(|x| !x.is_empty()) ||
                 element.has_attribute(&local_name!("imagesrcset")))
@@ -501,7 +503,7 @@ impl VirtualMethods for HTMLLinkElement {
             }
 
             if relations.contains(LinkRelations::PRELOAD) {
-                self.handle_preload_url();
+                self.handle_preload_url(cx.no_gc());
             }
         }
     }
@@ -521,8 +523,11 @@ impl HTMLLinkElement {
         // representing the state of el's as attribute.
         let element = self.upcast::<Element>();
         element
-            .get_attribute_string_value(&local_name!("as"))
-            .and_then(|attr| LinkProcessingOptions::translate_a_preload_destination(&attr))
+            .get_attribute_string_ref(&local_name!("as"))
+            .and_then(|attr| {
+                let attr = attr.as_attr_ref().value();
+                LinkProcessingOptions::translate_a_preload_destination(&attr)
+            })
     }
 
     /// <https://html.spec.whatwg.org/multipage/#create-link-options-from-element>
@@ -542,12 +547,17 @@ impl HTMLLinkElement {
             cryptographic_nonce_metadata: self.upcast::<Element>().nonce_value(),
             cross_origin: cors_setting_for_element(element),
             referrer_policy: referrer_policy_for_element(element),
-            policy_container: document.policy_container().to_owned(),
+            policy_container: document.policy_container().clone(),
             source_set: Some(self.source_set.borrow().clone()),
             origin: document.borrow().origin().immutable().to_owned(),
-            base_url: document.borrow().base_url(),
             request_client: global.request_client(None),
             referrer: global.get_referrer(),
+            fetch_priority: element
+                .get_attribute_string_ref(&local_name!("fetchpriority"))
+                .unwrap_or_default()
+                .value()
+                .as_ref()
+                .into(),
         };
 
         // Step 3. If el has an href attribute, then set options's href to the value of el's href attribute.
@@ -584,7 +594,12 @@ impl HTMLLinkElement {
         let options = self.processing_options();
 
         // Step 2. Let request be the result of creating a link request given options.
-        let Some(request) = options.create_link_request(self.owner_window().webview_id()) else {
+        let document = self.upcast::<Node>().owner_doc();
+        let Some(request) = options.create_link_request(
+            self.owner_window().webview_id(),
+            &self.owner_global(),
+            &document,
+        ) else {
             // Step 3. If request is null, then return.
             return None;
         };
@@ -658,7 +673,12 @@ impl HTMLLinkElement {
         options.destination = Destination::None;
 
         // Step 4. Let request be the result of creating a link request given options.
-        let Some(request) = options.create_link_request(self.owner_window().webview_id()) else {
+        let document = self.upcast::<Node>().owner_doc();
+        let Some(request) = options.create_link_request(
+            self.owner_window().webview_id(),
+            &self.owner_global(),
+            &document,
+        ) else {
             // Step 5. If request is null, then return.
             return;
         };
@@ -670,11 +690,9 @@ impl HTMLLinkElement {
         // (Step 7, firing load/error events is handled in the FetchResponseListener impl for LinkFetchContext)
 
         // Step 8. The user agent should fetch request, with processResponseConsumeBody set to processPrefetchResponse.
-        let document = self.upcast::<Node>().owner_doc();
         let fetch_context = LinkFetchContext {
             url,
             link: Some(Trusted::new(self)),
-            global: Trusted::new(&document.global()),
             type_: LinkFetchContextType::Prefetch,
             response_body: BytesMut::new(),
         };
@@ -698,7 +716,7 @@ impl HTMLLinkElement {
         // https://html.spec.whatwg.org/multipage/#link-type-stylesheet
         // > The default type for resources given by the stylesheet keyword is text/css.
         let type_ = element.get_string_attribute(&local_name!("type"));
-        if !type_.is_empty() && type_ != "text/css" {
+        if !type_.is_empty() && !type_.eq_ignore_ascii_case("text/css") {
             return;
         }
 
@@ -709,7 +727,7 @@ impl HTMLLinkElement {
         }
 
         // Step 2.
-        let link_url = match document.base_url().join(&href.str()) {
+        let link_url = match document.encoding_parse_a_url(&href.str()) {
             Ok(url) => url,
             Err(e) => {
                 debug!("Parsing url {} failed: {}", href, e);
@@ -720,10 +738,13 @@ impl HTMLLinkElement {
         // Step 3
         let cors_setting = cors_setting_for_element(element);
 
-        let mq_str = element
-            .get_attribute_string_value(&local_name!("media"))
+        let media_query_string = element
+            .get_attribute_string_ref(&local_name!("media"))
             .unwrap_or_default();
-        let media = MediaList::parse_media_list(&mq_str, document.window());
+        let media = MediaList::parse_media_list(
+            &media_query_string.as_attr_ref().value(),
+            document.window(),
+        );
         let media = Arc::new(document.style_shared_author_lock().wrap(media));
 
         let integrity_metadata = element
@@ -770,7 +791,10 @@ impl HTMLLinkElement {
         if !window.is_top_level() {
             return;
         }
-        let Ok(href) = self.Href().parse() else {
+
+        // Use the document's encoding to parse the URL, as the favicon URL is not necessarily UTF-8.
+        let document = self.upcast::<Node>().owner_doc();
+        let Ok(favicon_url) = document.encoding_parse_a_url(&self.Href()) else {
             return;
         };
 
@@ -779,8 +803,8 @@ impl HTMLLinkElement {
             .set(self.request_generation_id.get().increment());
 
         let cache_result = window.image_cache().get_cached_image_status(
-            href,
-            window.origin().immutable().clone(),
+            favicon_url.clone(),
+            window.origin().immutable(),
             cors_setting_for_element(self.upcast()),
         );
 
@@ -788,7 +812,7 @@ impl HTMLLinkElement {
             ImageCacheResult::Available(ImageOrMetadataAvailable::ImageAvailable {
                 image, ..
             }) => {
-                self.process_favicon_response(image);
+                self.owner_document().process_favicon_image(image, false);
             },
             ImageCacheResult::Available(ImageOrMetadataAvailable::MetadataAvailable(_, id)) |
             ImageCacheResult::Pending(id) => {
@@ -811,14 +835,9 @@ impl HTMLLinkElement {
                     id,
                 ));
 
-                let document = self.upcast::<Node>().owner_doc();
-                let fetch_context = FaviconFetchContext {
-                    url: self.owner_document().base_url(),
-                    image_cache: window.image_cache(),
-                    id,
-                    link: Trusted::new(self),
-                };
-                document.fetch_background(request, fetch_context);
+                let fetch_context =
+                    FaviconFetchContext::new(window.image_cache(), id, favicon_url, false);
+                document.fetch_favicon(request, fetch_context);
             },
             ImageCacheResult::FailedToLoadOrDecode => {},
         };
@@ -855,74 +874,18 @@ impl HTMLLinkElement {
                         return;
                     };
 
-                    element.process_favicon_response(image);
+                    element.owner_document().process_favicon_image(image, false);
                 }));
         })
     }
 
-    /// Rasterizes a loaded favicon file if necessary and notifies the embedder about it.
-    fn process_favicon_response(&self, image: Image) {
-        // TODO: Include the size attribute here
-        let window = self.owner_window();
-        let document = self.owner_document();
-
-        let send_rasterized_favicon_to_embedder = |raster_image: &pixels::RasterImage| {
-            // Let's not worry about animated favicons...
-            let frame = raster_image.first_frame();
-
-            let format = match raster_image.format {
-                PixelFormat::K8 => embedder_traits::PixelFormat::K8,
-                PixelFormat::KA8 => embedder_traits::PixelFormat::KA8,
-                PixelFormat::RGB8 => embedder_traits::PixelFormat::RGB8,
-                PixelFormat::RGBA8 => embedder_traits::PixelFormat::RGBA8,
-                PixelFormat::BGRA8 => embedder_traits::PixelFormat::BGRA8,
-            };
-
-            let embedder_image = embedder_traits::Image::new(
-                frame.width,
-                frame.height,
-                std::sync::Arc::new(GenericSharedMemory::from_arc_vec(
-                    raster_image.bytes.clone(),
-                )),
-                raster_image.frames[0].byte_range.clone(),
-                format,
-            );
-            document.set_favicon(embedder_image);
-        };
-
-        match image {
-            Image::Raster(raster_image) => send_rasterized_favicon_to_embedder(&raster_image),
-            Image::Vector(vector_image) => {
-                // This size is completely arbitrary.
-                let size = DeviceIntSize::new(250, 250);
-
-                let image_cache = window.image_cache();
-                if let Some(raster_image) =
-                    image_cache.rasterize_vector_image(vector_image.id, size, None)
-                {
-                    send_rasterized_favicon_to_embedder(&raster_image);
-                } else {
-                    // The rasterization callback will end up calling "process_favicon_response" again,
-                    // but this time with a raster image.
-                    let image_cache_sender = self.register_image_cache_callback(vector_image.id);
-                    image_cache.add_rasterization_complete_listener(
-                        window.pipeline_id(),
-                        vector_image.id,
-                        size,
-                        image_cache_sender,
-                    );
-                }
-            },
-        }
-    }
-
     /// <https://html.spec.whatwg.org/multipage/#link-type-preload:fetch-and-process-the-linked-resource-2>
     /// and type matching destination steps of <https://html.spec.whatwg.org/multipage/#preload>
-    fn handle_preload_url(&self) {
+    fn handle_preload_url(&self, no_gc: &NoGC) {
         // Step 1. Update the source set for el.
         self.source_set
-            .borrow_mut()
-            .update_source_set(self.upcast::<Element>());
+            .safe_borrow_mut(no_gc)
+            .update_source_set(no_gc, self.upcast::<Element>());
         // Step 2. Let options be the result of creating link options from el.
         let mut options = self.processing_options();
         // Step 3. Let destination be the result of translating the keyword
@@ -945,7 +908,7 @@ impl HTMLLinkElement {
         // Step 6. Preload options, with the following steps given a response response:
         let document = self.upcast::<Node>().owner_doc();
         options.preload(
-            self.owner_window().webview_id(),
+            self.owner_window_unrooted(no_gc).webview_id(),
             Some(Trusted::new(self)),
             &document,
         );
@@ -979,7 +942,10 @@ impl HTMLLinkElement {
         // Step 2. Let destination be the current state of el's as attribute (a destination), or "script" if it is in no state.
         let destination = el
             .get_attribute_string_value(&local_name!("as"))
-            .map(|value| value.to_ascii_lowercase())
+            .map(|mut value| {
+                value.make_ascii_lowercase();
+                value
+            })
             .and_then(|value| match value.as_str() {
                 // `Destination::from_str` will map an empty string to `Destination::None`
                 "" => None,
@@ -989,7 +955,7 @@ impl HTMLLinkElement {
             })
             .unwrap_or(Destination::Script);
 
-        let document = self.owner_document();
+        let document = self.owner_document_unrooted(cx.no_gc());
         let global = document.global();
 
         // A module preload destination is "json", "style", "text" or a script-like destination.
@@ -1039,7 +1005,8 @@ impl HTMLLinkElement {
         // Step 11. Let referrer policy be the current state of el's referrerpolicy attribute.
         let referrer_policy = referrer_policy_for_element(el);
 
-        // TODO Step 12. Let fetch priority be the current state of el's fetchpriority attribute.
+        // Step 12. Let fetch priority be the current state of el's fetchpriority attribute.
+        let fetch_priority = self.FetchPriority().into();
 
         // Step 13. Let options be a script fetch options whose cryptographic nonce is cryptographic nonce,
         // integrity metadata is integrity metadata, parser metadata is "not-parser-inserted",
@@ -1051,6 +1018,7 @@ impl HTMLLinkElement {
             credentials_mode,
             referrer_policy,
             render_blocking: false,
+            fetch_priority,
         };
 
         let link = DomRoot::from_ref(self);
@@ -1287,86 +1255,15 @@ impl HTMLLinkElementMethods<crate::DomTypeHolder> for HTMLLinkElement {
     fn GetSheet(&self, cx: &mut JSContext) -> Option<DomRoot<DOMStyleSheet>> {
         self.get_cssom_stylesheet(cx).map(DomRoot::upcast)
     }
-}
 
-struct FaviconFetchContext {
-    /// The `<link>` element that caused this fetch operation
-    link: Trusted<HTMLLinkElement>,
-    image_cache: std::sync::Arc<dyn ImageCache>,
-    id: PendingImageId,
-
-    /// The base url of the document that the `<link>` element belongs to.
-    url: ServoUrl,
-}
-
-impl FetchResponseListener for FaviconFetchContext {
-    fn process_request_body(&mut self, _: RequestId) {}
-
-    fn process_response(
-        &mut self,
-        _: &mut js::context::JSContext,
-        request_id: RequestId,
-        metadata: Result<FetchMetadata, NetworkError>,
-    ) {
-        self.image_cache.notify_pending_response(
-            self.id,
-            FetchResponseMsg::ProcessResponse(request_id, metadata),
-        );
-    }
-
-    fn process_response_chunk(
-        &mut self,
-        _: &mut js::context::JSContext,
-        request_id: RequestId,
-        chunk: Bytes,
-    ) {
-        self.image_cache.notify_pending_response(
-            self.id,
-            FetchResponseMsg::ProcessResponseChunk(request_id, chunk),
-        );
-    }
-
-    fn process_response_eof(
-        self,
-        cx: &mut js::context::JSContext,
-        request_id: RequestId,
-        response: Result<(), NetworkError>,
-        timing: ResourceFetchTiming,
-    ) {
-        self.image_cache.notify_pending_response(
-            self.id,
-            FetchResponseMsg::ProcessResponseEOF(request_id, response.clone(), timing.clone()),
-        );
-        submit_timing(cx, &self, &response, &timing);
-    }
-
-    fn process_csp_violations(
-        &mut self,
-        cx: &mut js::context::JSContext,
-        _request_id: RequestId,
-        violations: Vec<Violation>,
-    ) {
-        let global = &self.resource_timing_global();
-        global.report_csp_violations(cx, violations, None, None);
-    }
-
-    fn process_content_length(&mut self, request_id: RequestId, size: usize) {
-        self.image_cache.notify_pending_response(
-            self.id,
-            FetchResponseMsg::ProcessContentLength(request_id, size),
-        )
-    }
-}
-
-impl ResourceTimingListener for FaviconFetchContext {
-    fn resource_timing_information(&self) -> (InitiatorType, ServoUrl) {
-        (
-            InitiatorType::LocalName("link".to_string()),
-            self.url.clone(),
-        )
-    }
-
-    fn resource_timing_global(&self) -> DomRoot<GlobalScope> {
-        self.link.root().upcast::<Node>().owner_doc().global()
-    }
+    // <https://html.spec.whatwg.org/multipage/#dom-link-fetchpriority>
+    make_enumerated_getter!(
+        FetchPriority,
+        "fetchpriority",
+        "high" | "low" | "auto",
+        missing => "auto",
+        invalid => "auto"
+    );
+    // https://html.spec.whatwg.org/multipage/#dom-link-fetchpriority
+    make_setter!(SetFetchPriority, "fetchpriority");
 }

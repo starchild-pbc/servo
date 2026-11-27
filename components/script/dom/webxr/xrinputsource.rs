@@ -9,7 +9,8 @@ use js::conversions::ToJSValConvertible;
 use js::jsapi::Heap;
 use js::jsval::{JSVal, UndefinedValue};
 use js::rust::MutableHandleValue;
-use script_bindings::reflector::{Reflector, reflect_dom_object_with_cx};
+use script_bindings::codegen::GenericBindings::GamepadBinding::GamepadMappingType;
+use script_bindings::reflector::{Reflector, reflect_dom_object};
 use webxr_api::{Handedness, InputFrame, InputId, InputSource, TargetRayMode};
 
 use crate::dom::bindings::codegen::Bindings::XRInputSourceBinding::{
@@ -64,7 +65,7 @@ impl XRInputSource {
             window,
             0,
             String::new(),
-            "xr-standard".into(),
+            GamepadMappingType::Xr_standard,
             (-1.0, 1.0),
             (0.0, 1.0),
             GamepadSupportedHapticEffects {
@@ -74,10 +75,10 @@ impl XRInputSource {
             true,
         );
 
-        let source = reflect_dom_object_with_cx(
+        let source = reflect_dom_object(
+            cx,
             Box::new(XRInputSource::new_inherited(session, info, &gamepad)),
             window,
-            cx,
         );
 
         let mut realm = enter_auto_realm(cx, window);

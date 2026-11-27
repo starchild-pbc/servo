@@ -130,7 +130,7 @@ fn serialize_generic_sender_variants<T: Serialize, S: Serializer>(
                 ));
             } // We know everything is in one address-space, so we can "serialize" the sender by
             // sending a leaked Box pointer.
-            let sender_clone_addr = Box::leak(Box::new(sender.clone())) as *mut _ as usize;
+            let sender_clone_addr = Box::into_raw(Box::new(sender.clone())) as *mut _ as usize;
             s.serialize_newtype_variant("GenericSender", 1, "Crossbeam", &sender_clone_addr)
         },
     }
@@ -520,7 +520,8 @@ where
                     ));
                 } // We know everything is in one address-space, so we can "serialize" the receiver by
                 // sending a leaked Box pointer.
-                let receiver_clone_addr = Box::leak(Box::new(receiver.clone())) as *mut _ as usize;
+                let receiver_clone_addr =
+                    Box::into_raw(Box::new(receiver.clone())) as *mut _ as usize;
                 s.serialize_newtype_variant("GenericReceiver", 1, "Crossbeam", &receiver_clone_addr)
             },
         }
@@ -790,7 +791,7 @@ mod generic_receiversets_tests {
             let _ = snd2_c.send(20); // this might error with closed channel
         });
 
-        let select_result = set.select();
+        let select_result = set.selector().select();
         let channel_result = select_result.first().unwrap();
         assert_eq!(
             *channel_result,
@@ -818,7 +819,7 @@ mod generic_receiversets_tests {
             snd2_c.send(20).unwrap();
         });
 
-        let select_result = set.select();
+        let select_result = set.selector().select();
         let channel_result = select_result.first().unwrap();
         assert_eq!(
             *channel_result,
@@ -846,7 +847,7 @@ mod generic_receiversets_tests {
             let _ = snd2_c.send(20);
         });
 
-        let select_result = set.select();
+        let select_result = set.selector().select();
         let channel_result = select_result.first().unwrap();
         assert_eq!(
             *channel_result,
@@ -874,7 +875,7 @@ mod generic_receiversets_tests {
             snd2_c.send(20).unwrap();
         });
 
-        let select_result = set.select();
+        let select_result = set.selector().select();
         let channel_result = select_result.first().unwrap();
         assert_eq!(
             *channel_result,
@@ -903,7 +904,7 @@ mod generic_receiversets_tests {
             snd2.send(20).unwrap();
         });
         std::thread::sleep(Duration::from_secs(1));
-        let select_result = set.select();
+        let select_result = set.selector().select();
         let channel_result = select_result.first().unwrap();
         assert_eq!(
             *channel_result,
@@ -931,7 +932,7 @@ mod generic_receiversets_tests {
             snd2.send(20).unwrap();
         });
         std::thread::sleep(Duration::from_secs(1));
-        let select_result = set.select();
+        let select_result = set.selector().select();
         let channel_result = select_result.first().unwrap();
         assert_eq!(
             *channel_result,
@@ -959,7 +960,7 @@ mod generic_receiversets_tests {
             drop(snd2);
         });
 
-        let select_result = set.select();
+        let select_result = set.selector().select();
         let channel_result = select_result.first().unwrap();
         assert_eq!(
             *channel_result,
@@ -986,7 +987,7 @@ mod generic_receiversets_tests {
             drop(snd2);
         });
 
-        let select_result = set.select();
+        let select_result = set.selector().select();
         let channel_result = select_result.first().unwrap();
         assert_eq!(
             *channel_result,

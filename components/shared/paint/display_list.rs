@@ -15,7 +15,7 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use servo_base::Epoch;
 use servo_base::cross_process_instant::CrossProcessInstant;
-use servo_base::id::{LCPCandidateID, ScrollTreeNodeId};
+use servo_base::id::{ContainerTimingID, LCPCandidateID, ScrollTreeNodeId};
 use servo_base::print_tree::PrintTree;
 use servo_geometry::FastLayoutTransform;
 use style::values::specified::Overflow;
@@ -211,12 +211,20 @@ impl StickyNodeInfo {
 }
 
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+pub struct ExternalTransform {
+    pub name: String,
+    pub outer: webrender_api::units::LayoutTransform,
+    pub inner: webrender_api::units::LayoutTransform,
+}
+
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct ReferenceFrameNodeInfo {
     pub origin: LayoutPoint,
     /// Origin of this frame relative to the document for bounding box queries.
     pub frame_origin_for_query: LayoutPoint,
     pub transform_style: TransformStyle,
     pub transform: FastLayoutTransform,
+    pub external_transform: Option<Box<ExternalTransform>>,
     pub kind: ReferenceFrameKind,
 }
 
@@ -252,6 +260,13 @@ pub struct ScrollableNodeInfo {
 }
 
 impl ScrollableNodeInfo {
+    fn scroll_range(&self) -> (LayoutVector2D, LayoutVector2D) {
+        (
+            (self.content_rect.min - self.clip_rect.min).min(LayoutVector2D::zero()),
+            (self.content_rect.max - self.clip_rect.max).max(LayoutVector2D::zero()),
+        )
+    }
+
     fn scroll_to_offset(
         &mut self,
         new_offset: LayoutVector2D,
@@ -263,15 +278,14 @@ impl ScrollableNodeInfo {
             return None;
         }
 
-        let scrollable_size = self.scrollable_size();
         let original_layer_scroll_offset = self.offset;
-
-        if scrollable_size.width > 0. && self.scroll_sensitivity.x.contains(context) {
-            self.offset.x = new_offset.x.clamp(0.0, scrollable_size.width);
+        let (min_scroll_range, max_scroll_range) = self.scroll_range();
+        if min_scroll_range.x != max_scroll_range.x && self.scroll_sensitivity.x.contains(context) {
+            self.offset.x = new_offset.x.clamp(min_scroll_range.x, max_scroll_range.x);
         }
 
-        if scrollable_size.height > 0. && self.scroll_sensitivity.y.contains(context) {
-            self.offset.y = new_offset.y.clamp(0.0, scrollable_size.height);
+        if min_scroll_range.y != max_scroll_range.y && self.scroll_sensitivity.y.contains(context) {
+            self.offset.y = new_offset.y.clamp(min_scroll_range.y, max_scroll_range.y);
         }
 
         if self.offset != original_layer_scroll_offset {
@@ -293,38 +307,34 @@ impl ScrollableNodeInfo {
             return None;
         }
 
+        let (min_scroll_range, max_scroll_range) = self.scroll_range();
         let delta = match scroll_location {
             ScrollLocation::Delta(delta) => delta,
             ScrollLocation::Start => {
-                if self.offset.y.round() <= 0.0 {
+                let start = min_scroll_range.y;
+                if self.offset.y.round() <= start {
                     // Nothing to do on this layer.
                     return None;
                 }
 
-                self.offset.y = 0.0;
+                self.offset.y = start;
                 self.offset_changed.set(true);
                 return Some(self.offset);
             },
             ScrollLocation::End => {
-                let end_pos = self.scrollable_size().height;
-                if self.offset.y.round() >= end_pos {
+                let end = max_scroll_range.y;
+                if self.offset.y.round() >= end {
                     // Nothing to do on this layer.
                     return None;
                 }
 
-                self.offset.y = end_pos;
+                self.offset.y = end;
                 self.offset_changed.set(true);
                 return Some(self.offset);
             },
         };
 
         self.scroll_to_offset(self.offset + delta, context)
-    }
-}
-
-impl ScrollableNodeInfo {
-    fn scrollable_size(&self) -> LayoutSize {
-        self.content_rect.size() - self.clip_rect.size()
     }
 }
 
@@ -574,14 +584,14 @@ impl ScrollTree {
         external_id: ExternalScrollId,
     ) -> Option<(TouchAction, bool, bool)> {
         let node_id = self.node_with_external_scroll_node_id(external_id)?;
-        let SpatialTreeNodeInfo::Scroll(info) = &self.get_node(node_id).info else {
+        let SpatialTreeNodeInfo::Scroll(scroll_node_info) = &self.get_node(node_id).info else {
             return None;
         };
-        let scrollable_size = info.scrollable_size();
+        let (min_scroll_range, max_scroll_range) = scroll_node_info.scroll_range();
         Some((
-            info.touch_action,
-            scrollable_size.width > 0.,
-            scrollable_size.height > 0.,
+            scroll_node_info.touch_action,
+            min_scroll_range.x != max_scroll_range.x,
+            min_scroll_range.y != max_scroll_range.y,
         ))
     }
 
@@ -741,6 +751,44 @@ impl ScrollTree {
         transforms
     }
 
+    /// This is a replication of WebRender's code for determining the transform to use for
+    /// a reference frame which takes into account perspective frames that scroll relative
+    /// to different scroll frames.
+    fn reference_frame_transform(
+        &self,
+        node: &ScrollTreeNode,
+        info: &ReferenceFrameNodeInfo,
+        cumulative_sticky_offset: LayoutVector2D,
+    ) -> FastLayoutTransform {
+        let ReferenceFrameKind::Perspective {
+            scrolling_relative_to: Some(scrolling_relative_to),
+        } = &info.kind
+        else {
+            return info.transform;
+        };
+
+        let mut scroll_offset = LayoutVector2D::zero();
+        let mut current_node = node;
+        let mut ending_cumulative_sticky_offset = LayoutVector2D::zero();
+
+        while let Some(parent_id) = current_node.parent {
+            let parent_node = self.get_node(parent_id);
+            if let SpatialTreeNodeInfo::Scroll(parent_info) = &parent_node.info {
+                if parent_info.external_id == *scrolling_relative_to {
+                    ending_cumulative_sticky_offset = self.cumulative_sticky_offsets(parent_id);
+                    break;
+                }
+                scroll_offset += parent_info.offset;
+            }
+            current_node = parent_node;
+        }
+
+        scroll_offset -= cumulative_sticky_offset - ending_cumulative_sticky_offset;
+        info.transform
+            .pre_translate(-scroll_offset)
+            .then_translate(scroll_offset)
+    }
+
     /// Traverse a scroll node to its root to calculate the transform.
     #[servo_tracing::instrument(name = "ScrollTree::cumulative_node_transform_inner", skip_all)]
     fn cumulative_node_transform_inner(
@@ -768,9 +816,14 @@ impl ScrollTree {
                 // To apply a transformation we need to make sure the rectangle's
                 // coordinate space is the same as reference frame's coordinate space.
                 let offset = info.frame_origin_for_query.to_vector();
+                let transform = self.reference_frame_transform(
+                    node,
+                    info,
+                    parent_transforms.cumulative_sticky_offsets,
+                );
                 let node_to_parent_transform =
-                    info.transform.pre_translate(-offset).then_translate(offset);
-                let parent_to_node_transform = info.transform.inverse().map(|inverse_transform| {
+                    transform.pre_translate(-offset).then_translate(offset);
+                let parent_to_node_transform = transform.inverse().map(|inverse_transform| {
                     FastLayoutTransform::Offset(-info.origin.to_vector()).then(&inverse_transform)
                 });
                 ScrollTreeNodeTransformationCache {
@@ -973,6 +1026,11 @@ pub struct PaintDisplayListInfo {
     /// The WebRender [PipelineId] of this display list.
     pub pipeline_id: PipelineId,
 
+    /// A map of `<iframe>` [`PipelineId`]s to their rectangle and containing [`ScrollTreeNodeId`].
+    /// This can be used to translate from coordinates within an `<iframe>` to root WebView
+    /// coordinates.
+    pub iframes: FxHashMap<PipelineId, (ScrollTreeNodeId, LayoutRect)>,
+
     /// The [`ViewportDetails`] that describe the viewport in the script/layout thread at
     /// the time this display list was created.
     pub viewport_details: ViewportDetails,
@@ -1009,6 +1067,12 @@ pub struct PaintDisplayListInfo {
     /// The pair is the candidate's id and its reported area.
     pub lcp_candidate: Option<(LCPCandidateID, usize)>,
 
+    /// The Container Timing updates produced by this display list, if any. Only the IDs
+    /// travel here: the records themselves go straight from layout to script, and paint's
+    /// sole job is to hand these IDs back once the frame has actually been composited.
+    /// <https://wicg.github.io/container-timing/>
+    pub container_timing_candidates: Vec<ContainerTimingID>,
+
     /// If this display list contains a blinking caret, this value will be filled with its animation
     /// key and original color value so that the painter can animate the caret.
     pub caret_property_binding: Option<(PropertyBindingKey<ColorF>, ColorF)>,
@@ -1033,6 +1097,7 @@ impl PaintDisplayListInfo {
                 frame_origin_for_query: Default::default(),
                 transform_style: TransformStyle::Flat,
                 transform: FastLayoutTransform::identity(),
+                external_transform: None,
                 kind: ReferenceFrameKind::default(),
             }),
         );
@@ -1054,6 +1119,7 @@ impl PaintDisplayListInfo {
 
         PaintDisplayListInfo {
             pipeline_id,
+            iframes: Default::default(),
             viewport_details,
             content_size,
             epoch,
@@ -1062,12 +1128,16 @@ impl PaintDisplayListInfo {
             root_scroll_node_id,
             first_reflow,
             lcp_candidate: None,
+            container_timing_candidates: Vec::new(),
             paint_timing_report: PaintTimingReport::default(),
             paint_timing_info: PaintTimingInfo::now(),
             caret_property_binding: Default::default(),
         }
     }
 
+    /// Find the [`ExternalScrollId`] of the scroll node identified by the given
+    /// [`ScrollTreeNodeId`]. This will walk up the tree to find the first inclusive
+    /// ancestor scroll node.
     pub fn external_scroll_id_for_scroll_tree_node(
         &self,
         id: ScrollTreeNodeId,

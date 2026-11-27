@@ -79,6 +79,56 @@ dialog::backdrop {
   background: rgba(0,0,0,0.1);
 }
 
+[popover]:not(:popover-open):not(dialog[open]) {
+  display: none;
+}
+
+dialog:popover-open {
+  display: block;
+}
+
+[popover] {
+  position: fixed;
+  inset: 0;
+  width: fit-content;
+  height: fit-content;
+  margin: auto;
+  border: solid;
+  padding: 0.25em;
+  overflow: auto;
+  color: CanvasText;
+  background-color: Canvas;
+}
+
+/* FIXME: support ::backdrop */
+:popover-open::backdrop {
+  position: fixed;
+  inset: 0;
+  pointer-events: none !important;
+  background-color: transparent;
+}
+
+/* The internal-only -moz-inert property is used for propagating the inertness imposed by HTML.
+   https://html.spec.whatwg.org/multipage/#the-inert-attribute
+   https://html.spec.whatwg.org/multipage/#modal-dialogs-and-inert-subtrees
+   https://html.spec.whatwg.org/multipage/#the-button-element:inert
+   Adapted from Gecko:
+   https://searchfox.org/firefox-main/rev/efd2d1e6f77570ae6bc5294731a68101e45c81a3/layout/style/res/ua.css#187-190
+   https://searchfox.org/firefox-main/rev/efd2d1e6f77570ae6bc5294731a68101e45c81a3/layout/style/res/ua.css#379-384 */
+:-moz-inert { -moz-inert: inert; }
+select > button:first-child { -moz-inert: inert; }
+:-moz-topmost-modal:not([inert]) {
+  -moz-inert: none;
+  user-select: text;
+}
+
+/* The UA stylesheet is not specified yet. These rules match what the WPT tests expect.
+   https://drafts.csswg.org/css-ui-4/#inertness */
+[inert] { interactivity: inert !important; }
+dialog:modal { interactivity: auto; }
+:fullscreen { interactivity: auto; }
+
+/* https://html.spec.whatwg.org/multipage#phrasing-content-3 */
 cite, dfn, em, i, var { font-style: italic; }
 b, strong { font-weight: bolder; }
 code, kbd, samp, tt { font-family: monospace; }
@@ -106,16 +156,7 @@ a:link[rel~=help], a:visited[rel~=help],
 area:link[rel~=help], area:visited[rel~=help],
 link:link[rel~=help], link:visited[rel~=help] { cursor: help; }
 
-/*
- * FIXME: use `outline: auto;`
- */
-a:focus, area:focus {
-  outline: thin dotted;
-}
-
-input:focus, textarea:focus, button:focus {
-  outline: thin solid black;
-}
+:focus-visible { outline: auto; }
 
 mark { background: Mark; color: MarkText; }
 
@@ -131,7 +172,6 @@ q::after { content: close-quote; }
 br::before { content: "\A"; white-space: pre }
 
 nobr { white-space: nowrap; }
-wbr { display-outside: break-opportunity; } /* this also has bidi implications */
 nobr wbr { white-space: normal; }
 
 
@@ -239,8 +279,8 @@ dir, dl, menu, ol, ul { margin-top: 1em; margin-bottom: 1em; }
   margin-top: 0; margin-bottom: 0;
 }
 
-dd { margin-left: 40px; } /* FIXME: use margin-inline-start when supported */
-dir, menu, ol, ul { padding-left: 40px; } /* FIXME: use padding-inline-start when supported */
+dd { margin-inline-start: 40px; }
+dir, menu, ol, ul { padding-inline-start: 40px; }
 
 ol { list-style-type: decimal; }
 
@@ -288,23 +328,22 @@ th {
 thead, tbody, tfoot, table > tr { vertical-align: middle; }
 tr, td, th { vertical-align: inherit; }
 
-
-table, td, th { border-color: gray; }
 thead, tbody, tfoot, tr { border-color: inherit; }
+
 table:is(
   [rules=none i], [rules=groups i], [rules=rows i],
-  [rules=cols i], [rules=all i],
+  [rules=cols i],
   [frame=void i], [frame=above i], [frame=below i],
   [frame=hsides i], [frame=lhs i], [frame=rhs i],
   [frame=vsides i], [frame=box i], [frame=border i]
 ),
 table:is(
   [rules=none i], [rules=groups i], [rules=rows i],
-  [rules=cols i], [rules=all i]
+  [rules=cols i]
 ) > tr > :is(td, th),
 table:is(
   [rules=none i], [rules=groups i], [rules=rows i],
-  [rules=cols i], [rules=all i]
+  [rules=cols i]
 ) > :is(thead, tbody, tfoot) > tr > :is(td, th) {
   border-color: black;
 }
@@ -422,10 +461,21 @@ marquee {
   white-space: nowrap;
 }
 
-/* https://drafts.csswg.org/css-ui-4/#content-selection */
+/* https://drafts.csswg.org/css-ui-4/#content-selection
+
+   There seem to be discrepencies between browsers about which input types should have
+   what `user-select` values. See
+   https://github.com/w3c/csswg-drafts/issues/9709#issuecomment-2041439088
+*/
 button, meter, progress, select,
-/* https://github.com/w3c/csswg-drafts/issues/9709#issuecomment-2041439088 */
-input:is([type=color], [type=reset], [type=button], [type=submit])
+input:is(
+    [type=button],
+    [type=color],
+    [type=file],
+    [type=range],
+    [type=reset],
+    [type=submit]
+)
 {
   user-select: none;
 }

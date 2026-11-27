@@ -6,6 +6,7 @@ use std::cell::Cell;
 use std::default::Default;
 
 use bitflags::bitflags;
+#[cfg(feature = "devtools")]
 use devtools_traits::{TimelineMarker, TimelineMarkerType};
 use dom_struct::dom_struct;
 use embedder_traits::InputEventResult;
@@ -14,10 +15,12 @@ use js::rust::HandleObject;
 use keyboard_types::{Key, NamedKey};
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::PointerEventBinding::PointerEventMethods;
+use script_bindings::domstring::TracedDOMString;
 use script_bindings::match_domstring_ascii;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
 use script_bindings::traits::DomEventTrait;
 use servo_base::cross_process_instant::CrossProcessInstant;
+use smallvec::SmallVec;
 use stylo_atoms::Atom;
 
 use crate::dom::bindings::callback::ExceptionHandling;
@@ -36,6 +39,7 @@ use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
+use crate::dom::document::Document;
 use crate::dom::element::Element;
 use crate::dom::eventtarget::{EventListeners, EventTarget, ListenerPhase};
 use crate::dom::globalscope::GlobalScope;
@@ -44,10 +48,14 @@ use crate::dom::html::htmlslotelement::HTMLSlotElement;
 use crate::dom::mouseevent::MouseEvent;
 use crate::dom::node::virtualmethods::vtable_for;
 use crate::dom::node::{Node, NodeTraits};
-use crate::dom::shadowroot::ShadowRoot;
+use crate::dom::shadowroot::shadowroot::ShadowRoot;
 use crate::dom::types::{KeyboardEvent, PointerEvent, UserActivation};
 use crate::dom::window::Window;
 use crate::tasks::task::TaskOnce;
+
+/// Number of event path segments stored inline.
+/// TODO: confirm with benchmarks/real pages this is a good size?
+const EVENT_PATH_INLINE_CAPACITY: usize = 8;
 
 /// <https://dom.spec.whatwg.org/#concept-event>
 #[dom_struct]
@@ -84,7 +92,8 @@ pub(crate) struct Event {
     time_stamp: CrossProcessInstant,
 
     /// <https://dom.spec.whatwg.org/#event-path>
-    path: DomRefCell<Vec<EventPathSegment>>,
+    #[custom_trace]
+    path: DomRefCell<SmallVec<[EventPathSegment; EVENT_PATH_INLINE_CAPACITY]>>,
 
     /// <https://dom.spec.whatwg.org/#event-relatedtarget>
     related_target: MutNullableDom<EventTarget>,
@@ -295,6 +304,7 @@ impl Event {
         self.dispatch_inner(cx, target, legacy_target_override, None)
     }
 
+    /// <https://dom.spec.whatwg.org/#concept-event-dispatch>
     fn dispatch_inner(
         &self,
         cx: &mut JSContext,
@@ -357,10 +367,13 @@ impl Event {
         // Step 3. Let activationTarget be null.
         let mut activation_target = None;
 
+        // event's relatedTarget is not mutated while the path is being constructed, so root it once
+        // here instead of re-rooting it on every ancestor step below.
+        let event_related_target = self.related_target.get();
+
         // Step 4. Let relatedTarget be the result of retargeting event’s relatedTarget against target.
-        let related_target = self
-            .related_target
-            .get()
+        let related_target = event_related_target
+            .as_ref()
             .map(|related_target| related_target.retarget(&target));
 
         // Step 5. Let clearTargets be false.
@@ -369,7 +382,7 @@ impl Event {
         // Step 6. If target is not relatedTarget or target is event’s relatedTarget:
         let mut pre_activation_result: Option<InputActivationState> = None;
         if related_target.as_ref() != Some(&target) ||
-            self.related_target.get().as_ref() == Some(&target)
+            event_related_target.as_ref() == Some(&target)
         {
             // Step 6.1. Let touchTargets be a new list.
             // TODO
@@ -388,8 +401,8 @@ impl Event {
                 false,
             );
 
-            // Step 6.4. Let isActivationEvent be true, if event is a MouseEvent object and
-            // event’s type attribute is "click"; otherwise false.
+            // Step 6.4. Let isActivationEvent be true, if event is a MouseEvent object and event’s
+            // type attribute is "click"; otherwise false.
             let is_activation_event = self.is::<MouseEvent>() && self.type_() == atom!("click");
 
             // Step 6.5. If isActivationEvent is true and target has activation behavior,
@@ -418,6 +431,13 @@ impl Event {
             // Step 6.8. Let parent be the result of invoking target’s get the parent with event.
             let mut parent_or_none = target.get_the_parent(self);
             let mut done = false;
+
+            let target_root_of = |target: &EventTarget| {
+                target
+                    .downcast::<Node>()
+                    .map(|node| node.GetRootNode(&GetRootNodeOptions::empty()))
+            };
+            let mut target_root = target_root_of(&target);
 
             // Step 6.9. While parent is non-null:
             while let Some(parent) = parent_or_none.clone() {
@@ -451,9 +471,8 @@ impl Event {
                 }
 
                 // Step 6.9.3. Let relatedTarget be the result of retargeting event’s relatedTarget against parent.
-                let related_target = self
-                    .related_target
-                    .get()
+                let related_target = event_related_target
+                    .as_ref()
                     .map(|related_target| related_target.retarget(&parent));
 
                 // Step 6.9.4. Let touchTargets be a new list.
@@ -465,14 +484,20 @@ impl Event {
 
                 // Step 6.9.6. If parent is a Window object, or parent is a node and target’s root is a
                 // shadow-including inclusive ancestor of parent:
-                let root_is_shadow_inclusive_ancestor = parent
-                    .downcast::<Node>()
-                    .zip(target.downcast::<Node>())
-                    .is_some_and(|(parent, target)| {
-                        target
-                            .GetRootNode(&GetRootNodeOptions::empty())
-                            .is_shadow_including_inclusive_ancestor_of(parent)
-                    });
+                let root_is_shadow_inclusive_ancestor =
+                    match (parent.downcast::<Node>(), target_root.as_ref()) {
+                        (Some(parent_node), Some(root)) => {
+                            // Fast path: when `target` is a connected node outside any shadow
+                            // tree, its root is the Document. Every node reached by walking up
+                            // from `target` shares that document, so the Document is always a
+                            // shadow-including inclusive ancestor of `parent`. This avoids an
+                            // O(depth) ancestor walk here, which otherwise makes building the
+                            // path O(depth^2).
+                            root.is::<Document>() ||
+                                root.is_shadow_including_inclusive_ancestor_of(parent_node)
+                        },
+                        _ => false,
+                    };
                 if parent.is::<Window>() || root_is_shadow_inclusive_ancestor {
                     // Step 6.9.6.1. If isActivationEvent is true, event’s bubbles attribute is true, activationTarget
                     // is null, and parent has activation behavior, then set activationTarget to parent.
@@ -504,6 +529,8 @@ impl Event {
                 else {
                     // Step 6.9.8.1. Set target to parent.
                     target = parent.clone();
+                    // `target` changed, so its cached root node is stale.
+                    target_root = target_root_of(&target);
 
                     // Step 6.9.8.2. If isActivationEvent is true, activationTarget is null, and target has
                     // activation behavior, then set activationTarget to target.
@@ -575,8 +602,30 @@ impl Event {
                     .and_then(|activatable| activatable.legacy_pre_activation_behavior(cx));
             }
 
+            #[cfg(not(feature = "devtools"))]
+            let timeline_window: Option<DomRoot<Window>> = None;
+            #[cfg(feature = "devtools")]
             let timeline_window = DomRoot::downcast::<Window>(target.global())
                 .filter(|window| window.need_emit_timeline_marker(TimelineMarkerType::DOMEvent));
+
+            // Precompute, for each segment, the index of the segment whose shadow-adjusted
+            // target applies to it (its own, or the nearest preceding one that is non-null).
+            // "invoke" uses this to set event.target so resolving it once here turns invoke's
+            // per-segment backward scan which made dispatch O(path^2) into O(path). Indices
+            // keep this free of unrooted GC pointers: the targets stay reachable through the
+            // traced `self.path`.
+            let target_indices: SmallVec<[usize; EVENT_PATH_INLINE_CAPACITY]> = {
+                let path = self.path.borrow();
+                let mut current = 0;
+                let mut indices = SmallVec::with_capacity(path.len());
+                for (index, segment) in path.iter().enumerate() {
+                    if segment.shadow_adjusted_target.is_some() {
+                        current = index;
+                    }
+                    indices.push(current);
+                }
+                indices
+            };
 
             // Step 6.13. For each struct in event’s path, in reverse order:
             for (index, segment) in self.path.borrow().iter().enumerate().rev() {
@@ -594,7 +643,7 @@ impl Event {
                 invoke(
                     cx,
                     segment,
-                    index,
+                    target_indices[index],
                     self,
                     ListenerPhase::Capturing,
                     timeline_window.as_deref(),
@@ -624,7 +673,7 @@ impl Event {
                 invoke(
                     cx,
                     segment,
-                    index,
+                    target_indices[index],
                     self,
                     ListenerPhase::Bubbling,
                     timeline_window.as_deref(),
@@ -879,7 +928,7 @@ impl EventMethods<crate::DomTypeHolder> for Event {
 
     /// <https://dom.spec.whatwg.org/#dom-event-type>
     fn Type(&self) -> DOMString {
-        DOMString::from(&*self.type_()) // FIXME(ajeffrey): Directly convert from Atom to DOMString
+        TracedDOMString::from(self.type_()).root()
     }
 
     /// <https://dom.spec.whatwg.org/#dom-event-target>
@@ -900,14 +949,14 @@ impl EventMethods<crate::DomTypeHolder> for Event {
     /// <https://dom.spec.whatwg.org/#dom-event-composedpath>
     fn ComposedPath(&self) -> Vec<DomRoot<EventTarget>> {
         // Step 1. Let composedPath be an empty list.
-        let mut composed_path = vec![];
+        let mut reversed_composed_path = vec![];
 
         // Step 2. Let path be this’s path.
         let path = self.path.borrow();
 
         // Step 3. If path is empty, then return composedPath.
         if path.is_empty() {
-            return composed_path;
+            return reversed_composed_path;
         }
 
         // Step 4. Let currentTarget be this’s currentTarget attribute value.
@@ -915,7 +964,7 @@ impl EventMethods<crate::DomTypeHolder> for Event {
 
         // Step 5. Append currentTarget to composedPath.
         // TODO: https://github.com/whatwg/dom/issues/1343
-        composed_path.push(current_target.clone().expect(
+        reversed_composed_path.push(current_target.clone().expect(
             "Since the event's path is not empty it is being dispatched and must have a current target",
         ));
 
@@ -969,8 +1018,10 @@ impl EventMethods<crate::DomTypeHolder> for Event {
 
             // Step 12.2 If currentHiddenLevel is less than or equal to maxHiddenLevel,
             // then prepend path[index]'s invocation target to composedPath.
+            //
+            // Note: prepend one by one is slow. Reverse once after loop.
             if current_hidden_level <= max_hidden_level {
-                composed_path.insert(0, element.invocation_target.as_rooted());
+                reversed_composed_path.push(element.invocation_target.as_rooted());
             }
 
             // Step 12.3 If path[index]'s slot-in-closed-tree is true:
@@ -988,6 +1039,9 @@ impl EventMethods<crate::DomTypeHolder> for Event {
             // Step 12.4 Decrease index by 1.
         }
 
+        // Reverse once to achieve step 12.2's prepend.
+        reversed_composed_path.reverse();
+        let mut composed_path = reversed_composed_path;
         // Step 13. Set currentHiddenLevel and maxHiddenLevel to currentTargetHiddenSubtreeLevel.
         current_hidden_level = current_target_hidden_subtree_level;
         max_hidden_level = current_target_hidden_subtree_level;
@@ -1268,7 +1322,7 @@ impl TaskOnce for SimpleEventTask {
 fn invoke(
     cx: &mut JSContext,
     segment: &EventPathSegment,
-    segment_index_in_path: usize,
+    resolved_target_index: usize,
     event: &Event,
     phase: ListenerPhase,
     timeline_window: Option<&Window>,
@@ -1277,11 +1331,8 @@ fn invoke(
     // Step 1. Set event’s target to the shadow-adjusted target of the last struct in event’s path,
     // that is either struct or preceding struct, whose shadow-adjusted target is non-null.
     event.target.set(
-        event.path.borrow()[..segment_index_in_path + 1]
-            .iter()
-            .rev()
-            .flat_map(|segment| segment.shadow_adjusted_target.clone())
-            .next()
+        event.path.borrow()[resolved_target_index]
+            .shadow_adjusted_target
             .as_deref(),
     );
 
@@ -1299,7 +1350,7 @@ fn invoke(
     event.current_target.set(Some(&segment.invocation_target));
 
     // Step 6. Let listeners be a clone of event’s currentTarget attribute value’s event listener list.
-    let listeners = segment.invocation_target.get_listeners_for(&event.type_());
+    rooted!(&in(cx) let listeners = segment.invocation_target.get_listeners_for(&event.type_()));
 
     // Step 7. Let invocationTargetInShadowTree be struct’s invocation-target-in-shadow-tree.
     let invocation_target_in_shadow_tree = segment.invocation_target_in_shadow_tree;
@@ -1358,7 +1409,7 @@ fn inner_invoke(
     listeners: &EventListeners,
     phase: ListenerPhase,
     invocation_target_in_shadow_tree: bool,
-    timeline_window: Option<&Window>,
+    _timeline_window: Option<&Window>,
     legacy_output_did_listeners_throw: Option<&Cell<bool>>,
 ) -> bool {
     // Step 1. Let found be false.
@@ -1391,11 +1442,11 @@ fn inner_invoke(
             event_target.remove_listener(&event.type_(), listener);
         }
 
-        let Some(compiled_listener) =
-            listener
-                .borrow()
-                .get_compiled_listener(cx, &event_target, &event.type_())
-        else {
+        rooted!(&in(cx) let compiled_listener = listener
+            .borrow()
+            .get_compiled_listener(cx, &event_target, &event.type_())
+        );
+        let Some(compiled_listener) = &*compiled_listener else {
             continue;
         };
 
@@ -1425,6 +1476,7 @@ fn inner_invoke(
         //     Step 2.10.1 Report exception for listener’s callback’s corresponding JavaScript object’s
         //     associated realm’s global object.
         //     Step 2.10.2 Set legacyOutputDidListenersThrowFlag if given.
+        #[cfg(feature = "devtools")]
         let marker = TimelineMarker::start("DOMEvent".to_owned());
         if compiled_listener
             .call_or_handle_event(cx, &event_target, event, ExceptionHandling::Report)
@@ -1433,7 +1485,8 @@ fn inner_invoke(
         {
             flag.set(true);
         }
-        if let Some(window) = timeline_window {
+        #[cfg(feature = "devtools")]
+        if let Some(window) = _timeline_window {
             window.emit_timeline_marker(marker.end());
         }
 

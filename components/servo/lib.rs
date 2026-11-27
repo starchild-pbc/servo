@@ -44,7 +44,11 @@
 mod clipboard_delegate;
 #[cfg(feature = "gamepad")]
 mod gamepad_delegate;
-#[cfg(feature = "media-gstreamer")]
+mod geolocation_delegate;
+#[cfg(all(
+    feature = "media-gstreamer",
+    not(any(target_os = "android", target_env = "ohos"))
+))]
 mod gstreamer_plugins;
 mod javascript_evaluator;
 mod network_manager;
@@ -76,7 +80,8 @@ pub use net_traits::CookieSource;
 pub use net_traits::pub_domains::is_reg_domain;
 pub use paint::WebRenderDebugOption;
 pub use paint_api::rendering_context::{
-    OffscreenRenderingContext, RenderingContext, SoftwareRenderingContext, WindowRenderingContext,
+    ExternalTransformSampler, OffscreenRenderingContext, RenderingContext,
+    SoftwareRenderingContext, WindowRenderingContext,
 };
 // Expose our profile traits for servoshell, so we can instrument code there, but don't
 // add it as an official API.
@@ -107,6 +112,7 @@ pub use crate::clipboard_delegate::{ClipboardDelegate, StringRequest};
 pub use crate::gamepad_delegate::{
     GamepadDelegate, GamepadHapticEffectRequest, GamepadHapticEffectRequestType,
 };
+pub use crate::geolocation_delegate::{GeolocationDelegate, PositionRequest, PositionWatch};
 pub use crate::network_manager::{CacheEntry, NetworkManager};
 #[cfg(feature = "multiprocess")]
 pub use crate::servo::run_content_process;

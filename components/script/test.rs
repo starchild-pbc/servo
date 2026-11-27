@@ -4,7 +4,6 @@
 
 // For compile-fail tests only.
 // pub use script_bindings::cell::DomRefCell;
-pub use crate::dom::bindings::refcounted::TrustedPromise;
 // pub use crate::dom::bindings::root::Dom;
 pub use crate::dom::bindings::str::{ByteString, DOMString};
 // pub use crate::dom::node::Node;
@@ -23,7 +22,10 @@ pub mod size_of {
     use crate::dom::eventtarget::EventTarget;
     use crate::dom::html::htmldivelement::HTMLDivElement;
     use crate::dom::html::htmlelement::HTMLElement;
+    use crate::dom::html::htmlimageelement::HTMLImageElement;
+    use crate::dom::html::htmlscriptelement::HTMLScriptElement;
     use crate::dom::html::htmlspanelement::HTMLSpanElement;
+    use crate::dom::html::htmlvideoelement::HTMLVideoElement;
     use crate::dom::node::Node;
     use crate::dom::text::Text;
 
@@ -47,8 +49,20 @@ pub mod size_of {
         size_of::<HTMLElement>()
     }
 
+    pub fn HTMLImageElement() -> usize {
+        size_of::<HTMLImageElement>()
+    }
+
+    pub fn HTMLScriptElement() -> usize {
+        size_of::<HTMLScriptElement>()
+    }
+
     pub fn HTMLSpanElement() -> usize {
         size_of::<HTMLSpanElement>()
+    }
+
+    pub fn HTMLVideoElement() -> usize {
+        size_of::<HTMLVideoElement>()
     }
 
     pub fn Node() -> usize {
@@ -73,8 +87,10 @@ pub mod timeranges {
 }
 
 pub mod text_input {
+    pub use embedder_traits::EditingDirection;
+
     pub use crate::dom::html::form_controls::text_input::{
-        ClipboardProvider, Direction, Lines, SelectionDirection, TextInput,
+        ClipboardProvider, Lines, SelectionDirection, TextInput,
     };
 }
 
@@ -87,4 +103,8 @@ pub mod encoding_detection {
 pub mod unminify {
     pub use crate::dom::html::htmlscriptelement::substitute_with_local_script;
     pub use crate::unminify::create_output_file;
+}
+
+pub mod console {
+    pub use crate::dom::console::{ConsoleTable, TableRow};
 }

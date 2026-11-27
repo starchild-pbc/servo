@@ -14,8 +14,8 @@ use app_units::Au;
 use content_security_policy::Violation;
 use fonts_traits::{
     CSSFontFaceDescriptors, FontDescriptor, FontFaceRuleInfo, FontIdentifier, FontTemplate,
-    FontTemplateRef, FontTemplateRefMethods, StylesheetWebFontLoadFinishedCallback,
-    WebFontLoadEvent, WebFontSetDifference,
+    FontTemplateDescriptor, FontTemplateRef, FontTemplateRefMethods,
+    StylesheetWebFontLoadFinishedCallback, WebFontLoadEvent, WebFontSetDifference,
 };
 use log::{debug, trace};
 use malloc_size_of::MallocSizeOf;
@@ -36,6 +36,7 @@ use servo_arc::Arc as ServoArc;
 use servo_base::id::{PainterId, WebViewId};
 use servo_config::pref;
 use servo_url::ServoUrl;
+use skrifa::font::Blob;
 use style::Atom;
 use style::computed_values::font_variant_caps::T as FontVariantCaps;
 use style::font_face::{
@@ -51,7 +52,9 @@ use style::values::computed::font::{FamilyName, FontFamilyNameSyntax, SingleFont
 use style::values::specified::font::VariantAlternates;
 use url::Url;
 use uuid::Uuid;
-use webrender_api::{FontInstanceFlags, FontInstanceKey, FontKey, FontVariation};
+use webrender_api::{
+    FontInstanceFlags, FontInstanceKey, FontInstancePlatformOptions, FontKey, FontVariation,
+};
 
 use crate::font::{Font, FontFamilyDescriptor, FontGroup, FontRef, FontSearchScope};
 use crate::font_feature_values::{
@@ -59,8 +62,8 @@ use crate::font_feature_values::{
     ResolvedFontVariantAlternates,
 };
 use crate::font_store::{CrossThreadFontStore, FontStore};
-use crate::platform::font::PlatformFont;
-use crate::{FontData, LowercaseFontFamilyName, PlatformFontMethods, SystemFontServiceProxy};
+use crate::system_font_service_proxy::SystemFontServiceProxy;
+use crate::{FontData, LowercaseFontFamilyName, SkrifaFont};
 
 static SMALL_CAPS_SCALE_FACTOR: f32 = 0.8; // Matches FireFox (see gfxFont.h)
 
@@ -70,9 +73,50 @@ pub(crate) struct FontParameters {
     pub(crate) pt_size: Au,
     pub(crate) variations: Vec<FontVariation>,
     pub(crate) flags: FontInstanceFlags,
+    pub(crate) platform_options: FontInstancePlatformOptions,
 }
 
 pub type FontGroupRef = Arc<FontGroup>;
+
+/// A cache of [`SkrifaFont`] so that all fonts that share an identifier can share table data. This
+/// explicitly caches [`None`] when font creation fails to avoid trying to create a font over and
+/// over again in failure cases. Web fonts are cached per [`FontContext`] and system fonts are cached
+/// per `ScriptThread`.
+#[derive(Default, MallocSizeOf)]
+pub struct SkrifaFontCache {
+    #[conditional_malloc_size_of]
+    web_fonts: RwLock<HashMap<FontIdentifier, Option<Arc<SkrifaFont>>>>,
+    #[conditional_malloc_size_of]
+    system_font_service_proxy: Option<Arc<SystemFontServiceProxy>>,
+}
+
+impl SkrifaFontCache {
+    pub fn get(
+        &self,
+        font_identifier: &FontIdentifier,
+        create_function: impl FnOnce() -> Option<Arc<SkrifaFont>>,
+    ) -> Option<Arc<SkrifaFont>> {
+        if let FontIdentifier::Local(..) = font_identifier {
+            return self
+                .system_font_service_proxy
+                .as_ref()?
+                .skrifa_font(font_identifier, create_function);
+        }
+
+        if let Some(font) = self.web_fonts.read().get(font_identifier) {
+            return font.clone();
+        }
+
+        let mut fonts = self.web_fonts.write();
+        if let Some(font) = fonts.get(font_identifier) {
+            return font.clone();
+        }
+
+        let skrifa_font = create_function();
+        fonts.insert(font_identifier.clone(), skrifa_font.clone());
+        skrifa_font
+    }
+}
 
 /// The FontContext represents the per-thread/thread state necessary for
 /// working with fonts. It is the public API used by the layout and
@@ -112,6 +156,9 @@ pub struct FontContext {
     /// [`FontTemplate`] as each identifier refers to a URL.
     font_data: RwLock<HashMap<FontIdentifier, FontData>>,
 
+    /// A cache of `skrifa` `Font`s used to share table data between font instances.
+    skrifa_font_cache: SkrifaFontCache,
+
     have_removed_web_fonts: AtomicBool,
 
     /// Maps from a URL to all the `@font-face` rules that are currently waiting for the load to
@@ -148,7 +195,8 @@ pub trait NetworkTimingHandler: Send + std::fmt::Debug + MallocSizeOf {
 /// Document-specific data required to fetch a web font.
 #[derive(Debug, MallocSizeOf)]
 pub struct WebFontDocumentContext {
-    pub policy_container: PolicyContainer,
+    #[conditional_malloc_size_of]
+    pub policy_container: Arc<PolicyContainer>,
     pub request_client: RequestClient,
     pub document_url: ServoUrl,
     pub csp_handler: Box<dyn CspViolationHandler>,
@@ -173,9 +221,31 @@ impl FontContext {
         paint_api: CrossProcessPaintApi,
         resource_threads: ResourceThreads,
     ) -> Self {
-        Self {
+        Self::new_with_core_resource_thread(
             system_font_service_proxy,
-            resource_threads: Mutex::new(resource_threads.core_thread),
+            paint_api,
+            resource_threads.core_thread,
+        )
+    }
+
+    /// Creates an empty `FontContext` that uses the same services as this one. Workers use this
+    /// so that the fonts they load are kept separate from the fonts of the page that created them.
+    pub fn new_for_worker(&self) -> Self {
+        Self::new_with_core_resource_thread(
+            self.system_font_service_proxy.clone(),
+            self.paint_api.lock().clone(),
+            self.resource_threads.lock().clone(),
+        )
+    }
+
+    fn new_with_core_resource_thread(
+        system_font_service_proxy: Arc<SystemFontServiceProxy>,
+        paint_api: CrossProcessPaintApi,
+        core_resource_thread: CoreResourceThread,
+    ) -> Self {
+        Self {
+            system_font_service_proxy: system_font_service_proxy.clone(),
+            resource_threads: Mutex::new(core_resource_thread),
             paint_api: Mutex::new(paint_api),
             fonts: Default::default(),
             resolved_font_groups: Default::default(),
@@ -184,6 +254,10 @@ impl FontContext {
             webrender_font_instance_keys: RwLock::default(),
             have_removed_web_fonts: AtomicBool::new(false),
             font_data: RwLock::default(),
+            skrifa_font_cache: SkrifaFontCache {
+                web_fonts: Default::default(),
+                system_font_service_proxy: Some(system_font_service_proxy),
+            },
             currently_downloading_fonts: Default::default(),
             known_font_face_rules: Default::default(),
             font_feature_value_map: Default::default(),
@@ -294,6 +368,17 @@ impl FontContext {
             return font;
         }
 
+        // Use a shared system font cache, but only when this `FontTemplate` doesn't have a font-face
+        // rule (isn't a `font-face: local()` font).
+        let is_shareable_system_font =
+            matches!(&*font_template.identifier(), FontIdentifier::Local(..)) &&
+                font_template.borrow().font_face_rule.is_none();
+        let system_font_cache = self.system_font_service_proxy.system_font_cache();
+        if is_shareable_system_font && let Some(font) = system_font_cache.lock().get(&cache_key) {
+            fonts.insert(cache_key, font.clone());
+            return font.clone();
+        }
+
         // TODO: Inserting `None` into the cache here is a bit bogus. Instead we should somehow
         // mark this template as invalid so it isn't tried again.
         let font = self
@@ -303,6 +388,17 @@ impl FontContext {
                 synthesized_small_caps_font,
             )
             .ok();
+
+        let font = if is_shareable_system_font {
+            system_font_cache
+                .lock()
+                .entry(cache_key.clone())
+                .or_insert_with(|| font.clone())
+                .clone()
+        } else {
+            font
+        };
+
         fonts.insert(cache_key, font.clone());
         font
     }
@@ -368,6 +464,7 @@ impl FontContext {
             font_descriptor,
             self.get_font_data(&font_template.identifier()),
             synthesized_small_caps,
+            &self.skrifa_font_cache,
         )?)))
     }
 
@@ -382,6 +479,7 @@ impl FontContext {
                 font.template.identifier().to_owned(),
                 font.descriptor.pt_size,
                 font.webrender_font_instance_flags(),
+                font.webrender_font_instance_platform_options(),
                 font.variations().to_owned(),
                 painter_id,
             ),
@@ -390,6 +488,7 @@ impl FontContext {
                     font.template.clone(),
                     font.descriptor.pt_size,
                     font.webrender_font_instance_flags(),
+                    font.webrender_font_instance_platform_options(),
                     font.variations().to_owned(),
                     painter_id,
                 ),
@@ -401,6 +500,7 @@ impl FontContext {
         font_template: FontTemplateRef,
         pt_size: Au,
         flags: FontInstanceFlags,
+        platform_options: FontInstancePlatformOptions,
         variations: Vec<FontVariation>,
         painter_id: PainterId,
     ) -> FontInstanceKey {
@@ -427,6 +527,7 @@ impl FontContext {
             pt_size,
             variations: variations.clone(),
             flags,
+            platform_options,
         };
         *self
             .webrender_font_instance_keys
@@ -441,6 +542,7 @@ impl FontContext {
                     font_key,
                     pt_size.to_f32_px(),
                     flags,
+                    platform_options,
                     variations,
                 );
                 font_instance_key
@@ -479,7 +581,7 @@ impl FontContext {
                 return true;
             }
 
-            return pref!(layout_variable_fonts_enabled) &&
+            return pref!(layout_css_font_variations_enabled) &&
                 (string == "truetype-variations" ||
                     string == "opentype-variations" ||
                     string == "woff-variations" ||
@@ -558,17 +660,15 @@ impl FontContext {
         );
 
         let identifier = FontIdentifier::Web(url);
-        let handle =
-            match PlatformFont::new_from_data(identifier.clone(), &font_data, None, false) {
-                Ok(handle) => handle,
-                Err(error) => {
-                    debug!("Web font identifier={identifier:?} was rejected: {error}");
-                    return false;
-                },
-            };
+        let Some(skrifa_font) = self.skrifa_font_cache().get(&identifier, || {
+            SkrifaFont::new(Blob::Shared(Arc::new(font_data.clone())), 0)
+        }) else {
+            debug!("Web font identifier={identifier:?} was rejected");
+            return false;
+        };
 
         self.font_data.write().insert(identifier.clone(), font_data);
-        let descriptor = handle.descriptor();
+        let descriptor = FontTemplateDescriptor::from_skrifa_font(&skrifa_font);
         for download_state in download_states {
             let mut descriptor = descriptor.clone();
             descriptor.override_values_with_css_font_template_descriptors(
@@ -603,6 +703,10 @@ impl FontContext {
             .values()
             .flat_map(|bucket| bucket.iter())
             .any(|known_web_font| ServoArc::ptr_eq(&known_web_font.font_face_rule_entry, web_font))
+    }
+
+    pub(crate) fn skrifa_font_cache(&self) -> &SkrifaFontCache {
+        &self.skrifa_font_cache
     }
 }
 
@@ -844,6 +948,15 @@ impl FontContextWebFontMethods for Arc<FontContext> {
 }
 
 impl FontContext {
+    /// Removes all of the WebRender font resources that this `FontContext` created. This is for
+    /// owners that don't have a layout thread to do it when they go away, such as workers.
+    pub fn remove_all_webrender_resources(&self, painter_id: PainterId) {
+        let (keys, instance_keys) = self.collect_unused_webrender_resources(true /* all */);
+        self.paint_api
+            .lock()
+            .remove_unused_font_resources(painter_id, keys, instance_keys);
+    }
+
     pub fn collect_unused_webrender_resources(
         &self,
         all: bool,
@@ -870,6 +983,7 @@ impl FontContext {
         let mut font_data = self.font_data.write();
         let _fonts = self.fonts.write();
         let _font_groups = self.resolved_font_groups.write();
+        let mut skrifa_web_font_cache = self.skrifa_font_cache.web_fonts.write();
         let mut webrender_font_keys = self.webrender_font_keys.write();
         let mut webrender_font_instance_keys = self.webrender_font_instance_keys.write();
 
@@ -882,6 +996,8 @@ impl FontContext {
         }
 
         font_data.retain(|font_identifier, _| !unused_identifiers.contains(font_identifier));
+        skrifa_web_font_cache
+            .retain(|font_identifier, _| !unused_identifiers.contains(font_identifier));
 
         self.have_removed_web_fonts.store(false, Ordering::Relaxed);
 
@@ -967,11 +1083,12 @@ impl FontContext {
         let font_data = FontData::from_vec(bytes);
 
         let identifier = FontIdentifier::ArrayBuffer(Uuid::new_v4());
-        let handle =
-            PlatformFont::new_from_data(identifier.clone(), &font_data, None, false).ok()?;
+        let skrifa_font = self.skrifa_font_cache().get(&identifier, || {
+            SkrifaFont::new(Blob::Shared(Arc::new(font_data.clone())), 0)
+        })?;
 
-        let new_template = FontTemplate::new(identifier.clone(), handle.descriptor(), None);
-
+        let descriptor = FontTemplateDescriptor::from_skrifa_font(&skrifa_font);
+        let new_template = FontTemplate::new(identifier.clone(), descriptor, None);
         self.font_data.write().insert(identifier, font_data);
 
         Some((descriptors.family_name, new_template))
@@ -993,8 +1110,14 @@ impl FontContext {
             .iter()
             .rev()
             .filter(Self::is_supported_web_font_source)
+            // A script `FontFace` must load even if the same URL was already loaded for this
+            // family, otherwise the load would fail with no sources left.
             .filter(|source| {
-                self.is_local_or_unknown_url_font(&css_font_face_descriptors.family_name, source)
+                matches!(completion_handler, WebFontLoadInitiator::Script(_)) ||
+                    self.is_local_or_unknown_url_font(
+                        &css_font_face_descriptors.family_name,
+                        source,
+                    )
             })
             .cloned()
             .collect();
@@ -1431,8 +1554,8 @@ impl RemoteWebFontDownloader {
     }
 }
 
-#[derive(Debug, Eq, Hash, MallocSizeOf, PartialEq)]
-struct FontCacheKey {
+#[derive(Clone, Debug, Eq, Hash, MallocSizeOf, PartialEq)]
+pub(crate) struct FontCacheKey {
     font_identifier: FontIdentifier,
     font_descriptor: FontDescriptor,
 }

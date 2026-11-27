@@ -6,11 +6,11 @@ use std::iter::Filter;
 use std::str::Split;
 use std::sync::LazyLock;
 
-use aws_lc_rs::digest::{self};
 use base64::Engine;
 use net_traits::response::{Response, ResponseBody, ResponseType};
 use parking_lot::MutexGuard;
 use regex::Regex;
+use sha2::{Digest, Sha256, Sha384, Sha512};
 
 type StaticCharVec = &'static [char];
 /// A "space character" according to:
@@ -48,11 +48,11 @@ pub struct SriEntry<'a> {
     // TODO : Current version of spec does not define any option.
     // Can be refactored into appropriate datastructure when future
     // spec has more details.
-    pub opt: Option<String>,
+    pub opt: Option<&'a str>,
 }
 
 impl<'a> SriEntry<'a> {
-    pub fn new(algorithm: Algorithm, val: &'a str, opt: Option<String>) -> SriEntry<'a> {
+    pub fn new(algorithm: Algorithm, val: &'a str, opt: Option<&'a str>) -> SriEntry<'a> {
         SriEntry {
             algorithm,
             val,
@@ -87,7 +87,7 @@ fn parse_token<'a>(token: &'a str) -> Option<SriEntry<'a>> {
         // check if digest follows the base64 grammar defined by CSP spec
         .filter(|value| BASE64_GRAMMAR.is_match(value))?;
 
-    let opt = expression_and_option.next().map(|opt| (*opt).to_owned());
+    let opt = expression_and_option.next();
     Some(SriEntry::new(algorithm, digest, opt))
 }
 
@@ -140,13 +140,25 @@ pub fn get_strongest_metadata<'a>(integrity_metadata_list: Vec<SriEntry<'a>>) ->
 }
 
 /// <https://w3c.github.io/webappsec-subresource-integrity/#apply-algorithm-to-response>
-fn apply_algorithm_to_response(
-    body: MutexGuard<ResponseBody>,
-    algorithm: &'static digest::Algorithm,
-) -> String {
+fn apply_algorithm_to_response(body: MutexGuard<ResponseBody>, algorithm: Algorithm) -> String {
     if let ResponseBody::Done(ref vec) = *body {
-        let response_digest = digest::digest(algorithm, vec);
-        base64::engine::general_purpose::STANDARD.encode(response_digest)
+        match algorithm {
+            Algorithm::Sha256 => {
+                let mut hasher = Sha256::default();
+                hasher.update(vec);
+                base64::engine::general_purpose::STANDARD.encode(hasher.finalize())
+            },
+            Algorithm::Sha384 => {
+                let mut hasher = Sha384::default();
+                hasher.update(vec);
+                base64::engine::general_purpose::STANDARD.encode(hasher.finalize())
+            },
+            Algorithm::Sha512 => {
+                let mut hasher = Sha512::default();
+                hasher.update(vec);
+                base64::engine::general_purpose::STANDARD.encode(hasher.finalize())
+            },
+        }
     } else {
         unreachable!("Tried to calculate digest of incomplete response body")
     }
@@ -180,11 +192,7 @@ pub fn is_response_integrity_valid(integrity_metadata: &str, response: &Response
         let body = response.body.lock();
         let digest = item.val;
 
-        let hashed = match item.algorithm {
-            Algorithm::Sha256 => apply_algorithm_to_response(body, &digest::SHA256),
-            Algorithm::Sha384 => apply_algorithm_to_response(body, &digest::SHA384),
-            Algorithm::Sha512 => apply_algorithm_to_response(body, &digest::SHA512),
-        };
+        let hashed = apply_algorithm_to_response(body, item.algorithm);
 
         if hashed == digest {
             return true;

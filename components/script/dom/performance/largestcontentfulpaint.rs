@@ -3,11 +3,12 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use dom_struct::dom_struct;
-use js::context::JSContext;
+use js::context::{JSContext, NoGC};
+use layout_api::LCPCandidate;
 use paint_api::display_list::PaintTimingInfo;
+use script_bindings::domstring::TracedDOMString;
 use script_bindings::reflector::reflect_dom_object;
 use servo_base::cross_process_instant::CrossProcessInstant;
-use servo_url::ServoUrl;
 use time::Duration;
 
 use super::performanceentry::{EntryType, PerformanceEntry};
@@ -30,7 +31,7 @@ pub(crate) struct LargestContentfulPaint {
     #[no_trace]
     render_time: CrossProcessInstant,
     size: usize,
-    url: DOMString,
+    url: TracedDOMString,
     element: Option<Dom<Element>>,
     /// <https://www.w3.org/TR/paint-timing/#paint-timing-info>
     #[no_trace]
@@ -39,9 +40,9 @@ pub(crate) struct LargestContentfulPaint {
 
 impl LargestContentfulPaint {
     pub(crate) fn new_inherited(
-        size: usize,
-        url: Option<ServoUrl>,
+        candidate: &LCPCandidate,
         element: Option<&Element>,
+        load_time: Option<CrossProcessInstant>,
         paint_timing_info: PaintTimingInfo,
     ) -> LargestContentfulPaint {
         // From: <https://www.w3.org/TR/largest-contentful-paint/#sec-largest-contentful-paint-interface>
@@ -51,18 +52,21 @@ impl LargestContentfulPaint {
         let render_time = paint_timing_info.default_paint_timestamp();
         LargestContentfulPaint {
             entry: PerformanceEntry::new_inherited(
-                DOMString::new(),
+                DOMString::new().into(),
                 EntryType::LargestContentfulPaint,
                 Some(render_time),
                 Duration::ZERO,
             ),
-            load_time: None,
+            load_time,
             render_time,
-            size,
-            url: url.map(|u| DOMString::from(u.as_str())).unwrap_or_default(),
-            element: Some(Dom::from_ref(
-                element.expect("Element for LCP entry should be non-null"),
-            )),
+            size: candidate.area,
+            url: candidate
+                .url
+                .as_ref()
+                .map(|url| DOMString::from(url.as_str()))
+                .unwrap_or_default()
+                .traced(),
+            element: element.map(Dom::from_ref),
             paint_timing_info,
         }
     }
@@ -70,17 +74,17 @@ impl LargestContentfulPaint {
     pub(crate) fn new(
         cx: &mut JSContext,
         global: &GlobalScope,
-        size: usize,
-        url: Option<ServoUrl>,
+        candidate: &LCPCandidate,
         element: Option<&Element>,
+        load_time: Option<CrossProcessInstant>,
         paint_timing_info: PaintTimingInfo,
     ) -> DomRoot<LargestContentfulPaint> {
         reflect_dom_object(
             cx,
             Box::new(LargestContentfulPaint::new_inherited(
-                size,
-                url,
+                candidate,
                 element,
+                load_time,
                 paint_timing_info,
             )),
             global,
@@ -110,24 +114,24 @@ impl LargestContentfulPaintMethods<crate::DomTypeHolder> for LargestContentfulPa
 
     /// <https://www.w3.org/TR/largest-contentful-paint/#dom-largestcontentfulpaint-url>
     fn Url(&self) -> DOMString {
-        self.url.clone()
+        self.url.clone().root()
     }
 
     /// <https://www.w3.org/TR/largest-contentful-paint/#dom-largestcontentfulpaint-id>
-    fn Id(&self) -> DOMString {
-        self.GetElement()
+    fn Id(&self, no_gc: &NoGC) -> DOMString {
+        self.GetElement(no_gc)
             .map(|element| element.Id())
             .unwrap_or_default()
     }
 
     /// <https://www.w3.org/TR/largest-contentful-paint/#dom-largestcontentfulpaint-element>
-    fn GetElement(&self) -> Option<DomRoot<Element>> {
+    fn GetElement(&self, no_gc: &NoGC) -> Option<DomRoot<Element>> {
         self.element
             .as_ref()
             .filter(|element| {
                 element
                     .upcast::<Node>()
-                    .is_connected_with_browsing_context()
+                    .is_connected_with_browsing_context(no_gc)
             })
             .map(|element| element.as_rooted())
     }

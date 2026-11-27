@@ -2,7 +2,6 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -16,7 +15,6 @@ use js::context::JSContext;
 use js::jsapi::Heap;
 use js::jsval::JSVal;
 use js::rust::{HandleObject, MutableHandleValue};
-use net_traits::http_status::HttpStatus;
 use net_traits::image_cache::{
     ImageCache, ImageCacheResponseMessage, ImageCacheResult, ImageLoadListener,
     ImageOrMetadataAvailable, ImageResponse, PendingImageId,
@@ -26,18 +24,18 @@ use net_traits::{FetchMetadata, FetchResponseMsg, NetworkError, ResourceFetchTim
 use pixels::RasterImage;
 use rustc_hash::FxHashSet;
 use script_bindings::cell::DomRefCell;
+use script_bindings::domstring::TracedDOMString;
 use script_bindings::reflector::reflect_dom_object_with_proto;
 use servo_url::{ImmutableOrigin, ServoUrl};
 use uuid::Uuid;
 
-use crate::dom::bindings::callback::ExceptionHandling;
+use crate::dom::bindings::callback::{ExceptionHandling, RootedCallback};
 use crate::dom::bindings::codegen::Bindings::NotificationBinding::{
     NotificationAction, NotificationDirection, NotificationMethods, NotificationOptions,
     NotificationPermission, NotificationPermissionCallback,
 };
-use crate::dom::bindings::codegen::Bindings::PermissionStatusBinding::PermissionStatus_Binding::PermissionStatusMethods;
 use crate::dom::bindings::codegen::Bindings::PermissionStatusBinding::{
-    PermissionDescriptor, PermissionName, PermissionState,
+    PermissionDescriptor, PermissionName, PermissionState, PermissionStatusMethods,
 };
 use crate::dom::bindings::codegen::UnionTypes::UnsignedLongOrUnsignedLongSequence;
 use crate::dom::bindings::error::{Error, Fallible};
@@ -46,7 +44,6 @@ use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::{DOMString, USVString};
-use crate::dom::bindings::trace::RootedTraceableBox;
 use crate::dom::bindings::utils::to_frozen_array;
 use crate::dom::csp::{GlobalCspReporting, Violation};
 use crate::dom::eventtarget::EventTarget;
@@ -54,11 +51,12 @@ use crate::dom::globalscope::GlobalScope;
 use crate::dom::performanceresourcetiming::InitiatorType;
 use crate::dom::permissions::{PermissionAlgorithm, Permissions, descriptor_permission_state};
 use crate::dom::permissionstatus::PermissionStatus;
-use crate::dom::promise::Promise;
+use crate::dom::promise::{Promise, RootedPromise};
 use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
 use crate::dom::serviceworkerregistration::ServiceWorkerRegistration;
-use crate::fetch::fetch::{RequestWithGlobalScope, create_a_potential_cors_request};
+use crate::fetch::fetch::{RequestWithGlobalScope, create_a_potential_cors_request_with_claim};
 use crate::fetch::network_listener::{self, FetchResponseListener, ResourceTimingListener};
+use crate::url::ensure_blob_referenced_by_url_is_kept_alive;
 // TODO: Service Worker API (persistent notification)
 // https://notifications.spec.whatwg.org/#service-worker-api
 
@@ -69,9 +67,9 @@ pub(crate) struct Notification {
     /// <https://notifications.spec.whatwg.org/#service-worker-registration>
     serviceworker_registration: Option<Dom<ServiceWorkerRegistration>>,
     /// <https://notifications.spec.whatwg.org/#concept-title>
-    title: DOMString,
+    title: TracedDOMString,
     /// <https://notifications.spec.whatwg.org/#body>
-    body: DOMString,
+    body: TracedDOMString,
     /// <https://notifications.spec.whatwg.org/#data>
     #[ignore_malloc_size_of = "mozjs"]
     data: Heap<JSVal>,
@@ -84,11 +82,11 @@ pub(crate) struct Notification {
     /// <https://notifications.spec.whatwg.org/#badge-url>
     badge: Option<USVString>,
     /// <https://notifications.spec.whatwg.org/#concept-language>
-    lang: DOMString,
+    lang: TracedDOMString,
     /// <https://notifications.spec.whatwg.org/#silent-preference-flag>
     silent: Option<bool>,
     /// <https://notifications.spec.whatwg.org/#tag>
-    tag: DOMString,
+    tag: TracedDOMString,
     /// <https://notifications.spec.whatwg.org/#concept-origin>
     #[no_trace] // ImmutableOrigin is not traceable
     origin: ImmutableOrigin,
@@ -106,15 +104,15 @@ pub(crate) struct Notification {
     #[no_trace] // RequestId is not traceable
     pending_request_ids: DomRefCell<FxHashSet<RequestId>>,
     /// <https://notifications.spec.whatwg.org/#image-resource>
-    #[ignore_malloc_size_of = "RasterImage"]
+    #[conditional_malloc_size_of]
     #[no_trace]
     image_resource: DomRefCell<Option<Arc<RasterImage>>>,
     /// <https://notifications.spec.whatwg.org/#icon-resource>
-    #[ignore_malloc_size_of = "RasterImage"]
+    #[conditional_malloc_size_of]
     #[no_trace]
     icon_resource: DomRefCell<Option<Arc<RasterImage>>>,
     /// <https://notifications.spec.whatwg.org/#badge-resource>
-    #[ignore_malloc_size_of = "RasterImage"]
+    #[conditional_malloc_size_of]
     #[no_trace]
     badge_resource: DomRefCell<Option<Arc<RasterImage>>>,
 }
@@ -125,7 +123,7 @@ impl Notification {
         cx: &mut JSContext,
         global: &GlobalScope,
         title: DOMString,
-        options: RootedTraceableBox<NotificationOptions>,
+        options: &NotificationOptions,
         origin: ImmutableOrigin,
         base_url: ServoUrl,
         fallback_timestamp: u64,
@@ -136,7 +134,7 @@ impl Notification {
             Box::new(Notification::new_inherited(
                 global,
                 title,
-                &options,
+                options,
                 origin,
                 base_url,
                 fallback_timestamp,
@@ -154,7 +152,7 @@ impl Notification {
     fn new_inherited(
         global: &GlobalScope,
         title: DOMString,
-        options: &RootedTraceableBox<NotificationOptions>,
+        options: &NotificationOptions,
         origin: ImmutableOrigin,
         base_url: ServoUrl,
         fallback_timestamp: u64,
@@ -225,20 +223,20 @@ impl Notification {
             eventtarget: EventTarget::new_inherited(),
             // A non-persistent notification is a notification whose service worker registration is null.
             serviceworker_registration: None,
-            title,
-            body,
+            title: title.traced(),
+            body: body.traced(),
             data: Heap::default(),
             dir,
             image,
             icon,
             badge,
-            lang,
+            lang: lang.traced(),
             silent,
             origin,
             vibration_pattern,
             timestamp,
             renotify,
-            tag,
+            tag: tag.traced(),
             require_interaction,
             actions,
             pending_request_ids: DomRefCell::new(Default::default()),
@@ -352,7 +350,7 @@ impl NotificationMethods<crate::DomTypeHolder> for Notification {
         global: &GlobalScope,
         proto: Option<HandleObject>,
         title: DOMString,
-        options: RootedTraceableBox<NotificationOptions>,
+        options: &NotificationOptions,
     ) -> Fallible<DomRoot<Notification>> {
         // step 1: Check global is a ServiceWorkerGlobalScope
         if global.is::<ServiceWorkerGlobalScope>() {
@@ -401,8 +399,8 @@ impl NotificationMethods<crate::DomTypeHolder> for Notification {
     fn RequestPermission(
         cx: &mut JSContext,
         global: &GlobalScope,
-        permission_callback: Option<Rc<NotificationPermissionCallback>>,
-    ) -> Rc<Promise> {
+        permission_callback: Option<RootedCallback<NotificationPermissionCallback>>,
+    ) -> RootedPromise {
         // Step 2: Let promise be a new promise in this’s relevant Realm.
         let promise = Promise::new(cx, global);
 
@@ -411,7 +409,7 @@ impl NotificationMethods<crate::DomTypeHolder> for Notification {
         let notification_permission = request_notification_permission(cx, global);
 
         // Step 3.2: Queue a global task on the DOM manipulation task source given global to run these steps:
-        let trusted_promise = TrustedPromise::new(promise.clone());
+        let trusted_promise = TrustedPromise::from(&promise);
         let uuid = Uuid::new_v4().simple().to_string();
         let uuid_ = uuid.clone();
 
@@ -426,7 +424,10 @@ impl NotificationMethods<crate::DomTypeHolder> for Notification {
 
                 // Step 3.2.1: If deprecatedCallback is given,
                 //             then invoke deprecatedCallback with « permissionState » and "report".
-                if let Some(callback) = global.remove_notification_permission_request_callback(uuid_) {
+                if let Some(callback) = global
+                    .remove_notification_permission_request_callback(uuid_)
+                    .as_deref()
+                {
                     let _ = callback.Call__(cx, notification_permission, ExceptionHandling::Report);
                 }
 
@@ -455,7 +456,7 @@ impl NotificationMethods<crate::DomTypeHolder> for Notification {
 
     /// <https://notifications.spec.whatwg.org/#dom-notification-title>
     fn Title(&self) -> DOMString {
-        self.title.clone()
+        self.title.clone().root()
     }
 
     /// <https://notifications.spec.whatwg.org/#dom-notification-dir>
@@ -465,17 +466,17 @@ impl NotificationMethods<crate::DomTypeHolder> for Notification {
 
     /// <https://notifications.spec.whatwg.org/#dom-notification-lang>
     fn Lang(&self) -> DOMString {
-        self.lang.clone()
+        self.lang.clone().root()
     }
 
     /// <https://notifications.spec.whatwg.org/#dom-notification-body>
     fn Body(&self) -> DOMString {
-        self.body.clone()
+        self.body.clone().root()
     }
 
     /// <https://notifications.spec.whatwg.org/#dom-notification-tag>
     fn Tag(&self) -> DOMString {
-        self.tag.clone()
+        self.tag.clone().root()
     }
 
     /// <https://notifications.spec.whatwg.org/#dom-notification-image>
@@ -580,8 +581,8 @@ struct Action {
     /// <https://notifications.spec.whatwg.org/#action-icon-url>
     icon_url: Option<USVString>,
     /// <https://notifications.spec.whatwg.org/#action-icon-resource>
-    #[ignore_malloc_size_of = "RasterImage"]
     #[no_trace]
+    #[conditional_malloc_size_of]
     icon_resource: DomRefCell<Option<Arc<RasterImage>>>,
 }
 
@@ -590,7 +591,7 @@ fn create_notification_with_settings_object(
     cx: &mut JSContext,
     global: &GlobalScope,
     title: DOMString,
-    options: RootedTraceableBox<NotificationOptions>,
+    options: &NotificationOptions,
     proto: Option<HandleObject>,
 ) -> Fallible<DomRoot<Notification>> {
     // step 1: Let origin be settings’s origin.
@@ -623,7 +624,7 @@ fn create_notification(
     cx: &mut JSContext,
     global: &GlobalScope,
     title: DOMString,
-    options: RootedTraceableBox<NotificationOptions>,
+    options: &NotificationOptions,
     origin: ImmutableOrigin,
     base_url: ServoUrl,
     fallback_timestamp: u64,
@@ -704,7 +705,7 @@ fn request_notification_permission(
     cx: &mut JSContext,
     global: &GlobalScope,
 ) -> NotificationPermission {
-    let promise = &Promise::new_rooted(cx, global);
+    let promise = &Promise::new(cx, global);
     let descriptor = PermissionDescriptor {
         name: PermissionName::Notifications,
     };
@@ -734,8 +735,6 @@ struct ResourceFetchListener {
     pending_image_id: PendingImageId,
     /// A reference to the global image cache.
     image_cache: Arc<dyn ImageCache>,
-    /// The notification instance which makes this request.
-    notification: Trusted<Notification>,
     /// Request status that indicates whether this request failed, and the reason.
     status: Result<(), NetworkError>,
     /// Resource URL of this request.
@@ -743,48 +742,29 @@ struct ResourceFetchListener {
 }
 
 impl FetchResponseListener for ResourceFetchListener {
-    fn process_request_body(&mut self, _: RequestId) {}
+    fn process_request_body(&mut self, _: &GlobalScope, _: RequestId) {}
 
     fn process_response(
         &mut self,
         _: &mut js::context::JSContext,
+        _: &GlobalScope,
         request_id: RequestId,
         metadata: Result<FetchMetadata, NetworkError>,
     ) {
-        self.image_cache.notify_pending_response(
-            self.pending_image_id,
-            FetchResponseMsg::ProcessResponse(request_id, metadata.clone()),
+        self.status = network_listener::check_response_status(
+            metadata.as_ref().ok().map(FetchMetadata::metadata),
         );
 
-        let metadata = metadata.ok().map(|meta| match meta {
-            FetchMetadata::Unfiltered(m) => m,
-            FetchMetadata::Filtered { unsafe_, .. } => unsafe_,
-        });
-
-        let status = metadata
-            .as_ref()
-            .map(|m| m.status.clone())
-            .unwrap_or_else(HttpStatus::new_error);
-
-        self.status = {
-            if status.is_success() {
-                Ok(())
-            } else if status.is_error() {
-                Err(NetworkError::ResourceLoadError(
-                    "No http status code received".to_owned(),
-                ))
-            } else {
-                Err(NetworkError::ResourceLoadError(format!(
-                    "HTTP error code {}",
-                    status.code()
-                )))
-            }
-        };
+        self.image_cache.notify_pending_response(
+            self.pending_image_id,
+            FetchResponseMsg::ProcessResponse(request_id, metadata),
+        );
     }
 
     fn process_response_chunk(
         &mut self,
         _: &mut js::context::JSContext,
+        _: &GlobalScope,
         request_id: RequestId,
         payload: Bytes,
     ) {
@@ -799,6 +779,7 @@ impl FetchResponseListener for ResourceFetchListener {
     fn process_response_eof(
         self,
         cx: &mut JSContext,
+        global: &GlobalScope,
         request_id: RequestId,
         response: Result<(), NetworkError>,
         timing: ResourceFetchTiming,
@@ -807,16 +788,16 @@ impl FetchResponseListener for ResourceFetchListener {
             self.pending_image_id,
             FetchResponseMsg::ProcessResponseEOF(request_id, response.clone(), timing.clone()),
         );
-        network_listener::submit_timing(cx, &self, &response, &timing);
+        network_listener::submit_timing(cx, global, &self, &response, &timing);
     }
 
     fn process_csp_violations(
         &mut self,
         cx: &mut js::context::JSContext,
+        global: &GlobalScope,
         _request_id: RequestId,
         violations: Vec<Violation>,
     ) {
-        let global = &self.resource_timing_global();
         global.report_csp_violations(cx, violations, None, None);
     }
 
@@ -832,18 +813,15 @@ impl ResourceTimingListener for ResourceFetchListener {
     fn resource_timing_information(&self) -> (InitiatorType, ServoUrl) {
         (InitiatorType::Other, self.url.clone())
     }
-
-    fn resource_timing_global(&self) -> DomRoot<GlobalScope> {
-        self.notification.root().global()
-    }
 }
 
 impl Notification {
     fn build_resource_request(&self, url: &ServoUrl) -> RequestBuilder {
         let global = &self.global();
-        create_a_potential_cors_request(
+        let url = ensure_blob_referenced_by_url_is_kept_alive(global, url.clone());
+        create_a_potential_cors_request_with_claim(
             None,
-            url.clone(),
+            url,
             Destination::Image,
             None, // TODO: check which CORS should be used
             None,
@@ -897,7 +875,7 @@ impl Notification {
 
         let cache_result = global.image_cache().get_cached_image_status(
             request.url.url(),
-            global.origin().immutable().clone(),
+            global.origin().immutable(),
             None, // TODO: check which CORS should be used
         );
         match cache_result {
@@ -1022,7 +1000,6 @@ impl Notification {
         let context = ResourceFetchListener {
             pending_image_id,
             image_cache: global.image_cache(),
-            notification: Trusted::new(self),
             url: request.url.url(),
             status: Ok(()),
         };

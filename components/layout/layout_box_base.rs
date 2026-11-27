@@ -18,19 +18,21 @@ use style::properties::ComputedValues;
 use style::values::specified::align::AlignFlags;
 use style_traits::CSSPixel;
 
+use crate::containing_block::{
+    ConstraintSpace, ContainingBlock, ContainingBlockSize, HasQuirkyBlockSize,
+};
 use crate::context::LayoutContext;
 use crate::dom::{LayoutBox, WeakLayoutBox};
 use crate::flow::CollapsibleWithParentStartMargin;
 use crate::formatting_contexts::Baselines;
 use crate::fragment_tree::{
-    BaseFragmentInfo, BoxFragment, CollapsedBlockMargins, Fragment, FragmentStatus,
-    SpecificLayoutInfo,
+    BaseFragmentInfo, BoxFragment, CollapsedBlockMargins, Fragment, FragmentChildren,
+    FragmentStatus, SpecificLayoutInfo,
 };
 use crate::geom::LogicalSides1D;
 use crate::positioned::{PositioningContext, relative_adjustement};
 use crate::sizing::{ComputeInlineContentSizes, InlineContentSizesResult, SizeConstraint};
 use crate::traversal::ElementDamageSet;
-use crate::{ConstraintSpace, ContainingBlock, ContainingBlockSize};
 
 /// A box tree node that handles containing information about style and the original DOM
 /// node or pseudo-element that it is based on. This also handles caching of layout values
@@ -43,7 +45,7 @@ pub(crate) struct LayoutBoxBase {
     pub base_fragment_info: BaseFragmentInfo,
     pub style: ServoArc<ComputedValues>,
     pub cached_inline_content_size:
-        AtomicRefCell<Option<Box<(SizeConstraint, InlineContentSizesResult)>>>,
+        AtomicRefCell<Option<Box<(SizeConstraint, HasQuirkyBlockSize, InlineContentSizesResult)>>>,
     pub outer_inline_content_sizes_depend_on_content: AtomicBool,
 
     /// The cached layout results for this [`LayoutBoxBase`]. These are either cached
@@ -102,9 +104,11 @@ impl LayoutBoxBase {
     ) -> InlineContentSizesResult {
         let mut cache = self.cached_inline_content_size.borrow_mut();
         if let Some(cached_inline_content_size) = cache.as_ref() {
-            let (previous_cb_block_size, result) = **cached_inline_content_size;
+            let (previous_cb_maybe_quirky_block_size, had_quirky_block_size, result) =
+                **cached_inline_content_size;
             if !result.depends_on_block_constraints ||
-                previous_cb_block_size == constraint_space.block_size
+                (previous_cb_maybe_quirky_block_size == constraint_space.maybe_quirky_block_size &&
+                    had_quirky_block_size == constraint_space.has_quirky_block_size)
             {
                 return result;
             }
@@ -113,7 +117,11 @@ impl LayoutBoxBase {
 
         let result =
             layout_box.compute_inline_content_sizes_with_fixup(layout_context, constraint_space);
-        *cache = Some(Box::new((constraint_space.block_size, result)));
+        *cache = Some(Box::new((
+            constraint_space.maybe_quirky_block_size,
+            constraint_space.has_quirky_block_size,
+            result,
+        )));
         result
     }
 
@@ -148,7 +156,6 @@ impl LayoutBoxBase {
         }
     }
 
-    #[expect(unused)]
     pub(crate) fn parent_box(&self) -> Option<LayoutBox> {
         self.parent_box.as_ref().and_then(WeakLayoutBox::upgrade)
     }
@@ -199,11 +206,10 @@ impl LayoutBoxBase {
         self.invalidate_caches(damage_set)
     }
 
-    pub(crate) fn cached_independent_formatting_context_layout_if_applicable(
+    pub(crate) fn cached_content_block_size_under_default_constraint_if_applicable(
         &self,
-        positioning_context: &mut PositioningContext,
-        containing_block_for_children: &ContainingBlock<'_>,
-    ) -> Option<IndependentFormattingContextLayoutResult> {
+        inline_size: Au,
+    ) -> Option<Au> {
         if self.cached_layout_result_dirty.load(Ordering::Relaxed) {
             return None;
         }
@@ -214,38 +220,72 @@ impl LayoutBoxBase {
         };
 
         let cache = &**cache;
-        if cache.containing_block_for_children_size.inline !=
-            containing_block_for_children.size.inline
-        {
-            return None;
-        }
-        if cache.containing_block_for_children_size.block !=
-            containing_block_for_children.size.block &&
-            cache.result.depends_on_block_constraints
-        {
+        if !cache.applicable_for_inline_size(inline_size) {
             return None;
         }
 
+        cache.content_block_size_under_default_constraint
+    }
+
+    /// Attempts to retrieve the cached layout results. In case of error (the cache is empty,
+    /// dirty, or the value isn't suitable) it provides the cached content block size that
+    /// we would get under a default constraint, if applicable.
+    pub(crate) fn cached_independent_formatting_context_layout_if_applicable(
+        &self,
+        positioning_context: &mut PositioningContext,
+        containing_block_for_children: &ContainingBlock<'_>,
+    ) -> Result<IndependentFormattingContextLayoutResult, Option<Au>> {
+        if self.cached_layout_result_dirty.load(Ordering::Relaxed) {
+            return Err(None);
+        }
+
+        let cache = self.cached_layout_result.borrow();
+        let Some(LayoutResultAndInputs::IndependentFormattingContext(cache)) = &*cache else {
+            return Err(None);
+        };
+
+        let cache = &**cache;
+        if !cache.applicable_for_inline_size(containing_block_for_children.inline_size()) {
+            return Err(None);
+        }
+        if !cache.applicable_for_block_size(
+            containing_block_for_children.maybe_quirky_block_size(),
+            containing_block_for_children.size.has_quirky_block_size,
+        ) {
+            return Err(cache.content_block_size_under_default_constraint);
+        }
+
         positioning_context.append(cache.positioning_context.clone());
-        Some(cache.result.clone())
+        Ok(cache.result.clone())
     }
 
     pub(crate) fn cache_independent_formatting_context_layout(
         &self,
         containing_block_for_children: &ContainingBlock<'_>,
         child_positioning_context: &PositioningContext,
+        content_block_size_under_default_constraint: Option<Au>,
         result: &IndependentFormattingContextLayoutResult,
     ) {
         self.cached_layout_result_dirty
             .store(false, Ordering::Relaxed);
-        *self.cached_layout_result.borrow_mut() =
-            Some(LayoutResultAndInputs::IndependentFormattingContext(
-                Box::new(IndependentFormattingContextLayoutResultAndInputs {
-                    result: result.clone(),
-                    positioning_context: child_positioning_context.clone(),
-                    containing_block_for_children_size: containing_block_for_children.size.clone(),
-                }),
-            ));
+        let mut result_and_inputs = IndependentFormattingContextLayoutResultAndInputs {
+            result: result.clone(),
+            positioning_context: child_positioning_context.clone(),
+            containing_block_for_children_size: containing_block_for_children.size.clone(),
+            content_block_size_under_default_constraint,
+        };
+        if content_block_size_under_default_constraint.is_none() &&
+            result_and_inputs.applicable_for_block_size(
+                SizeConstraint::default(),
+                HasQuirkyBlockSize::default(),
+            )
+        {
+            result_and_inputs.content_block_size_under_default_constraint =
+                Some(result.content_block_size);
+        }
+        *self.cached_layout_result.borrow_mut() = Some(
+            LayoutResultAndInputs::IndependentFormattingContext(Box::new(result_and_inputs)),
+        );
     }
 
     pub(crate) fn cached_same_formatting_context_block_if_applicable(
@@ -269,7 +309,7 @@ impl LayoutBoxBase {
         if result.containing_block_size != containing_block.size ||
             result.containing_block_writing_mode != containing_block.style.writing_mode ||
             result.containing_block_justify_items !=
-                containing_block.style.clone_justify_items().computed.0.0 ||
+                containing_block.style.get_justify_items().computed.0.0 ||
             result.collapsible_with_parent_start_margin != collapsible_with_parent_start_margin ||
             result.ignore_block_margins_for_stretch != ignore_block_margins_for_stretch ||
             result.has_inline_parent != has_inline_parent
@@ -280,9 +320,9 @@ impl LayoutBoxBase {
         let fragment = result.result.fragment.clone();
         {
             let mut origin = result.result.original_offset;
-            if self.style.clone_position() == Position::Relative {
+            if self.style.get_box().position == Position::Relative {
                 origin += relative_adjustement(&self.style, containing_block)
-                    .to_physical_vector(containing_block.style.writing_mode)
+                    .to_physical_offset(containing_block.style.writing_mode)
             }
             fragment.base.set_rect_origin(origin);
         }
@@ -301,9 +341,9 @@ impl LayoutBoxBase {
         let mut original_offset;
         {
             original_offset = fragment.content_rect().origin;
-            if self.style.clone_position() == Position::Relative {
+            if self.style.get_box().position == Position::Relative {
                 original_offset -= relative_adjustement(&self.style, containing_block)
-                    .to_physical_vector(containing_block.style.writing_mode)
+                    .to_physical_offset(containing_block.style.writing_mode)
             }
         }
 
@@ -320,7 +360,7 @@ impl LayoutBoxBase {
                     containing_block_writing_mode: containing_block.style.writing_mode,
                     containing_block_justify_items: containing_block
                         .style
-                        .clone_justify_items()
+                        .get_justify_items()
                         .computed
                         .0
                         .0,
@@ -360,7 +400,7 @@ pub(crate) enum LayoutResultAndInputs {
 
 #[derive(Clone, MallocSizeOf)]
 pub(crate) struct IndependentFormattingContextLayoutResult {
-    pub fragments: Vec<Fragment>,
+    pub fragments: FragmentChildren,
 
     /// <https://drafts.csswg.org/css2/visudet.html#root-height>
     pub content_block_size: Au,
@@ -400,6 +440,37 @@ pub(crate) struct IndependentFormattingContextLayoutResultAndInputs {
     /// A [`PositioningContext`] holding absolutely-positioned descendants
     /// collected during the layout of this box.
     pub positioning_context: PositioningContext,
+
+    /// The [`IndependentFormattingContextLayoutResult::content_block_size`]
+    /// that we would get if [`Self::containing_block_for_children_size`] had
+    /// a block size of [`SizeConstraint::default()`], if we know that.
+    /// This is not an input, but we don't always need it, so it's not a
+    /// direct output either. Also note it's not necessarily computed from
+    /// the current inputs, can be reused from previous compatible ones.
+    content_block_size_under_default_constraint: Option<Au>,
+}
+
+impl IndependentFormattingContextLayoutResultAndInputs {
+    #[inline]
+    fn applicable_for_inline_size(&self, inline_size: Au) -> bool {
+        self.containing_block_for_children_size.inline_size == inline_size
+    }
+
+    #[inline]
+    fn applicable_for_block_size(
+        &self,
+        maybe_quirky_block_size: SizeConstraint,
+        has_quirky_block_size: HasQuirkyBlockSize,
+    ) -> bool {
+        !self.result.depends_on_block_constraints ||
+            (self
+                .containing_block_for_children_size
+                .maybe_quirky_block_size ==
+                maybe_quirky_block_size &&
+                self.containing_block_for_children_size
+                    .has_quirky_block_size ==
+                    has_quirky_block_size)
+    }
 }
 
 #[derive(Clone, MallocSizeOf)]

@@ -6,7 +6,6 @@
 
 use std::cell::{Cell, Ref, RefCell};
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::rc::Rc;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
@@ -32,10 +31,10 @@ use servo::{
     AllowOrDenyRequest, AuthenticationRequest, BluetoothDeviceSelectionRequest, CSSPixel,
     ConsoleLogLevel, CreateNewWebViewRequest, DeviceIntPoint, DeviceIntSize, EmbedderControl,
     EmbedderControlId, EventLoopWaker, GenericSender, InputEvent, InputEventId, InputEventResult,
-    JSValue, LoadStatus, MediaSessionEvent, PermissionRequest, PrefValue, Preferences,
-    ScreenshotCaptureError, Servo, ServoDelegate, ServoError, TraversalId, UserContentManager,
-    WebDriverCommandMsg, WebDriverJSResult, WebDriverLoadStatus, WebDriverScriptCommand,
-    WebDriverSenders, WebView, WebViewDelegate, WebViewId,
+    JSValue, LoadStatus, PermissionRequest, PrefValue, Preferences, ScreenshotCaptureError, Servo,
+    ServoDelegate, ServoError, UserContentManager, WebDriverCommandMsg, WebDriverJSResult,
+    WebDriverLoadStatus, WebDriverLoadStatusMessage, WebDriverScriptCommand, WebDriverSenders,
+    WebView, WebViewDelegate, WebViewId,
 };
 use url::Url;
 
@@ -72,6 +71,9 @@ pub struct WebViewCollection {
     /// The [`WebView`] that is currently active. This is the [`WebView`] that is shown and has
     /// input focus.
     active_webview_id: Option<WebViewId>,
+
+    /// Whether or not the active WebView in this collection has system focus.
+    has_system_focus: bool,
 }
 
 impl WebViewCollection {
@@ -138,22 +140,33 @@ impl WebViewCollection {
         self.active_webview_id = Some(id_to_activate);
         for (webview_id, webview) in self.all_in_creation_order() {
             if id_to_activate == webview_id {
+                if self.has_system_focus {
+                    webview.set_focused(true);
+                }
                 webview.show();
-                webview.focus();
             } else {
+                if self.has_system_focus {
+                    webview.set_focused(false);
+                }
                 webview.hide();
-                webview.blur();
             }
         }
     }
 
     pub(crate) fn activate_webview_by_index(&mut self, index: usize) {
         let Some(webview_id) = self.creation_order.get(index) else {
-            // Just ignore requests to activate uknown WebViews. This can happen by pressing
+            // Just ignore requests to activate unknown WebViews. This can happen by pressing
             // keyboard shortcuts in the interface.
             return;
         };
         self.activate_webview(*webview_id);
+    }
+
+    pub(crate) fn set_focused(&mut self, focused: bool) {
+        self.has_system_focus = focused;
+        if let Some(active) = self.active() {
+            active.set_focused(focused);
+        }
     }
 }
 
@@ -217,10 +230,12 @@ pub(crate) struct RunningAppState {
     experimental_preferences_enabled: Cell<bool>,
 
     /// The set of [`ServoShellWindow`]s that currently exist for this instance of servoshell.
+    ///
+    /// These are stored in creation order to ensure consistent focus behavior.
     // This is the last field of the struct to ensure that windows are dropped *after* all
     // other references to the relevant rendering contexts have been destroyed.
     // See https://github.com/servo/servo/issues/36711.
-    windows: RefCell<HashMap<ServoShellWindowId, Rc<ServoShellWindow>>>,
+    windows: RefCell<Vec<Rc<ServoShellWindow>>>,
 
     /// The currently focused [`ServoShellWindow`], if one is focused.
     focused_window: RefCell<Option<Rc<ServoShellWindow>>>,
@@ -290,22 +305,18 @@ impl RunningAppState {
         creation_request: TopLevelWebViewCreationRequest,
     ) -> Rc<ServoShellWindow> {
         let window = Rc::new(ServoShellWindow::new(platform_window.clone()));
-        self.windows
-            .borrow_mut()
-            .insert(window.id(), window.clone());
+        self.windows.borrow_mut().push(window.clone());
         window.create_and_activate_toplevel_webview(self.clone(), creation_request);
 
         // If the window already has platform focus, mark it as focused in our application state.
         if platform_window.has_platform_focus() {
-            self.focus_window(window.clone());
+            self.set_window_has_focus(window.clone(), true);
         }
 
         window
     }
 
-    pub(crate) fn windows<'a>(
-        &'a self,
-    ) -> Ref<'a, HashMap<ServoShellWindowId, Rc<ServoShellWindow>>> {
+    pub(crate) fn windows<'a>(&'a self) -> Ref<'a, Vec<Rc<ServoShellWindow>>> {
         self.windows.borrow()
     }
 
@@ -313,19 +324,43 @@ impl RunningAppState {
         self.focused_window.borrow().clone()
     }
 
-    pub(crate) fn focus_window(&self, window: Rc<ServoShellWindow>) {
-        window.focus();
-        *self.focused_window.borrow_mut() = Some(window);
+    pub(crate) fn set_window_has_focus(&self, window: Rc<ServoShellWindow>, has_focus: bool) {
+        let mut focused_window = self.focused_window.borrow_mut();
+
+        // If another window had focus before and this new window is gaining it, then
+        // ensure that the old window is explicitly unfocused.
+        if let Some(previously_focused_window) = &*focused_window &&
+            !Rc::ptr_eq(previously_focused_window, &window) &&
+            has_focus
+        {
+            previously_focused_window
+                .webview_collection_mut()
+                .set_focused(false);
+        }
+
+        window.webview_collection_mut().set_focused(has_focus);
+
+        if let Some(previously_focused_window) = &*focused_window &&
+            Rc::ptr_eq(previously_focused_window, &window) &&
+            !has_focus
+        {
+            *focused_window = None;
+        } else if has_focus {
+            *focused_window = Some(window);
+        }
     }
 
-    #[cfg_attr(any(target_os = "android", target_env = "ohos"), expect(dead_code))]
     pub(crate) fn window(&self, id: ServoShellWindowId) -> Option<Rc<ServoShellWindow>> {
-        self.windows.borrow().get(&id).cloned()
+        self.windows
+            .borrow()
+            .iter()
+            .find(|window| window.id() == id)
+            .cloned()
     }
 
     pub(crate) fn webview_by_id(&self, webview_id: WebViewId) -> Option<WebView> {
         self.windows()
-            .values()
+            .iter()
             .find_map(|window| window.webview_by_id(webview_id))
     }
 
@@ -395,7 +430,8 @@ impl RunningAppState {
 
     /// Close any [`ServoShellWindow`] that doesn't have an open [`WebView`].
     fn close_empty_windows(&self) {
-        self.windows.borrow_mut().retain(|_, window| {
+        let mut move_focus = false;
+        self.windows.borrow_mut().retain(|window| {
             if !self.exit_scheduled.get() && !window.should_close() {
                 return true;
             }
@@ -404,9 +440,23 @@ impl RunningAppState {
                 Rc::ptr_eq(window, &focused_window)
             {
                 *self.focused_window.borrow_mut() = None;
+                move_focus = !focused_window.platform_window().platform_manages_focus();
             }
             false
         });
+
+        // If the platform doesn't manage focus, then focus the most recently opened
+        // window.
+        if move_focus &&
+            let Some(newly_focused_window) = self
+                .windows()
+                .iter()
+                .rev()
+                .find(|window| !window.platform_window().platform_manages_focus())
+                .cloned()
+        {
+            self.set_window_has_focus(newly_focused_window, true);
+        }
     }
 
     /// Spins the internal application event loop.
@@ -424,12 +474,12 @@ impl RunningAppState {
 
         self.servo.spin_event_loop();
 
-        for window in self.windows.borrow().values() {
+        for window in self.windows.borrow().iter() {
             window.update_and_request_repaint_if_necessary(self);
         }
 
         // We clone here to avoid a double borrow. User interface commands can update the list of windows.
-        let windows: Vec<_> = self.windows.borrow().values().cloned().collect();
+        let windows: Vec<_> = self.windows.borrow().iter().cloned().collect();
         for window in windows {
             window.handle_interface_commands(self, create_platform_window);
         }
@@ -457,7 +507,7 @@ impl RunningAppState {
         // ServoShellWindow yet.
         let rendering_context = webview.rendering_context();
         self.windows()
-            .values()
+            .iter()
             .find(|window| {
                 Rc::ptr_eq(
                     &window.platform_window().rendering_context(),
@@ -514,21 +564,10 @@ impl RunningAppState {
         });
     }
 
-    pub(crate) fn set_pending_traversal(
-        &self,
-        traversal_id: TraversalId,
-        sender: GenericSender<WebDriverLoadStatus>,
-    ) {
-        self.webdriver_senders
-            .borrow_mut()
-            .pending_traversals
-            .insert(traversal_id, sender);
-    }
-
     pub(crate) fn set_load_status_sender(
         &self,
         webview_id: WebViewId,
-        sender: GenericSender<WebDriverLoadStatus>,
+        sender: GenericSender<WebDriverLoadStatusMessage>,
     ) {
         self.webdriver_senders
             .borrow_mut()
@@ -536,7 +575,7 @@ impl RunningAppState {
             .insert(webview_id, sender);
     }
 
-    fn remove_load_status_sender(&self, webview_id: WebViewId) {
+    pub(crate) fn remove_load_status_sender(&self, webview_id: WebViewId) {
         self.webdriver_senders
             .borrow_mut()
             .load_status_senders
@@ -598,24 +637,13 @@ impl RunningAppState {
                 // safely set a new interrupt sender and remove the previous one here.
                 self.set_script_command_interrupt_sender(Some(response_sender.clone()));
             },
-            WebDriverScriptCommand::AddLoadStatusSender(webview_id, load_status_sender) => {
-                self.set_load_status_sender(*webview_id, load_status_sender.clone());
-            },
-            WebDriverScriptCommand::RemoveLoadStatusSender(webview_id) => {
-                self.remove_load_status_sender(*webview_id);
-            },
             _ => {
                 self.set_script_command_interrupt_sender(None);
             },
         }
     }
 
-    pub(crate) fn handle_webdriver_load_url(
-        &self,
-        webview_id: WebViewId,
-        url: Url,
-        load_status_sender: GenericSender<WebDriverLoadStatus>,
-    ) {
+    pub(crate) fn handle_webdriver_load_url(&self, webview_id: WebViewId, url: Url) {
         let Some(webview) = self.webview_by_id(webview_id) else {
             return;
         };
@@ -624,7 +652,6 @@ impl RunningAppState {
             .dismiss_embedder_controls_for_webview(webview_id);
 
         info!("Loading URL in webview {}: {}", webview_id, url);
-        self.set_load_status_sender(webview_id, load_status_sender);
         webview.load(url);
     }
 
@@ -648,11 +675,6 @@ impl RunningAppState {
             return;
         };
         gamepad_delegate.handle_gamepad_events(event, gamepad_name, gamepad_index, active_webview);
-    }
-
-    #[cfg(not(any(target_os = "android", target_env = "ohos")))]
-    pub(crate) fn handle_focused(&self, window: Rc<ServoShellWindow>) {
-        *self.focused_window.borrow_mut() = Some(window);
     }
 
     /// Interrupt any ongoing WebDriver-based script evaluation.
@@ -685,12 +707,8 @@ impl RunningAppState {
             return;
         }
 
-        for window in self.windows().values() {
-            for (_, webview) in window.webviews() {
-                // Activate accessibility in the WebView.
-                // There are two sites like this; this is the a11y activation site.
-                webview.set_accessibility_active(active);
-            }
+        for window in self.windows().iter() {
+            window.set_accessibility_active(active);
         }
     }
 
@@ -714,14 +732,6 @@ impl WebViewDelegate for RunningAppState {
 
     fn notify_page_title_changed(&self, webview: WebView, _: Option<String>) {
         self.window_for_webview(&webview).set_needs_update();
-    }
-
-    fn notify_traversal_complete(&self, _webview: WebView, traversal_id: TraversalId) {
-        let mut webdriver_state = self.webdriver_senders.borrow_mut();
-        if let Entry::Occupied(entry) = webdriver_state.pending_traversals.entry(traversal_id) {
-            let sender = entry.remove();
-            let _ = sender.send(WebDriverLoadStatus::Complete);
-        }
     }
 
     fn request_move_to(&self, webview: WebView, new_position: DeviceIntPoint) {
@@ -763,7 +773,6 @@ impl WebViewDelegate for RunningAppState {
             .delegate(parent_webview.delegate())
             .build();
 
-        webview.notify_theme_change(platform_window.theme());
         window.add_webview(webview.clone());
         window.activate_webview(webview.id());
     }
@@ -796,15 +805,7 @@ impl WebViewDelegate for RunningAppState {
     fn notify_load_status_changed(&self, webview: WebView, status: LoadStatus) {
         self.window_for_webview(&webview).set_needs_update();
 
-        if status == LoadStatus::Complete {
-            if let Some(sender) = self
-                .webdriver_senders
-                .borrow_mut()
-                .load_status_senders
-                .remove(&webview.id())
-            {
-                let _ = sender.send(WebDriverLoadStatus::Complete);
-            }
+        if matches!(status, LoadStatus::Complete | LoadStatus::Stopped) {
             self.maybe_request_screenshot(webview);
         }
     }
@@ -844,7 +845,10 @@ impl WebViewDelegate for RunningAppState {
                     .load_status_senders
                     .get(&webview.id())
                 {
-                    let _ = sender.send(WebDriverLoadStatus::Blocked);
+                    let _ = sender.send(WebDriverLoadStatusMessage {
+                        webview_id: webview.id(),
+                        status: WebDriverLoadStatus::Blocked,
+                    });
                 };
             }
 
@@ -871,11 +875,6 @@ impl WebViewDelegate for RunningAppState {
     fn notify_favicon_changed(&self, webview: WebView) {
         self.window_for_webview(&webview)
             .notify_favicon_changed(webview);
-    }
-
-    fn notify_media_session_event(&self, webview: WebView, event: MediaSessionEvent) {
-        self.platform_window_for_webview(&webview)
-            .notify_media_session_event(event);
     }
 
     fn notify_crashed(&self, webview: WebView, reason: String, backtrace: Option<String>) {

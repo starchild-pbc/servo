@@ -37,7 +37,6 @@ use crate::fetch::body::{
     BodyMixin, BodyType, Extractable, ExtractedBody, body_text_stream,
     clone_body_stream_for_dom_body, consume_body,
 };
-use crate::runtime::script_runtime::StreamConsumer;
 
 #[dom_struct]
 pub(crate) struct Response {
@@ -58,14 +57,12 @@ pub(crate) struct Response {
     /// The stream that receives network delivered bytes for Fetch responses.
     /// This must remain stable even if `body_stream` is replaced by `tee()` branches during `clone()`.
     fetch_body_stream: MutNullableDom<ReadableStream>,
-    #[ignore_malloc_size_of = "StreamConsumer"]
-    stream_consumer: DomRefCell<Option<StreamConsumer>>,
     /// FIXME: This should be removed.
     redirected: Cell<bool>,
 }
 
 impl Response {
-    pub(crate) fn new_inherited(stream: DomRoot<ReadableStream>) -> Response {
+    pub(crate) fn new_inherited(body_stream: Option<&ReadableStream>) -> Response {
         Response {
             reflector_: Reflector::new(),
             headers_reflector: Default::default(),
@@ -73,9 +70,8 @@ impl Response {
             response_type: DomRefCell::new(DOMResponseType::Default),
             url: DomRefCell::new(None),
             url_list: DomRefCell::new(vec![]),
-            body_stream: MutNullableDom::new(Some(&*stream)),
-            fetch_body_stream: MutNullableDom::new(Some(&*stream)),
-            stream_consumer: DomRefCell::new(None),
+            body_stream: MutNullableDom::new(body_stream),
+            fetch_body_stream: MutNullableDom::new(body_stream),
             redirected: Cell::new(false),
         }
     }
@@ -90,13 +86,30 @@ impl Response {
         global: &GlobalScope,
         proto: Option<HandleObject>,
     ) -> DomRoot<Response> {
-        let stream = ReadableStream::new_with_external_underlying_source(
+        reflect_dom_object_with_proto(cx, Box::new(Response::new_inherited(None)), global, proto)
+    }
+
+    /// Create a `Response` whose body stream receives the chunks delivered by the network.
+    /// This is only for the fetch machinery; a JS-created `Response` is never network-backed.
+    pub(crate) fn new_fetch_response(
+        cx: &mut js::context::JSContext,
+        global: &GlobalScope,
+    ) -> DomRoot<Response> {
+        // Step 14. of https://fetch.spec.whatwg.org/#concept-http-network-fetch
+        // Set up stream with byte reading support with pullAlgorithm set to
+        // pullAlgorithm, cancelAlgorithm set to cancelAlgorithm.
+        let stream = ReadableStream::new_with_external_underlying_byte_source(
             cx,
             global,
             UnderlyingSourceType::FetchResponse,
         )
         .expect("Failed to create ReadableStream with external underlying source");
-        reflect_dom_object_with_proto(cx, Box::new(Response::new_inherited(stream)), global, proto)
+        reflect_dom_object_with_proto(
+            cx,
+            Box::new(Response::new_inherited(Some(&stream))),
+            global,
+            None,
+        )
     }
 
     pub(crate) fn error_stream(&self, cx: &mut js::context::JSContext, error: Error) {
@@ -428,7 +441,7 @@ fn initialize_response(
 
     // 5. If init["headers"] exists, then fill response’s headers with init["headers"].
     if let Some(ref headers_member) = init.headers {
-        response.Headers(cx).fill(Some(headers_member.clone()))?;
+        response.Headers(cx).fill(Some(headers_member))?;
     }
 
     // 6. If body is non-null, then:
@@ -454,7 +467,7 @@ fn initialize_response(
         {
             response.Headers(cx).Append(
                 ByteString::new(b"Content-Type".to_vec()),
-                ByteString::new(content_type_contents.as_bytes().to_vec()),
+                ByteString::new(content_type_contents.as_bytes(cx.no_gc()).to_vec()),
             )?;
         };
     } else {
@@ -531,15 +544,8 @@ impl Response {
         }
     }
 
-    pub(crate) fn set_stream_consumer(&self, sc: Option<StreamConsumer>) {
-        *self.stream_consumer.borrow_mut() = sc;
-    }
-
     pub(crate) fn stream_chunk(&self, cx: &mut js::context::JSContext, chunk: Bytes) {
-        // Note, are these two actually mutually exclusive?
-        if let Some(stream_consumer) = self.stream_consumer.borrow().as_ref() {
-            stream_consumer.consume_chunk(&chunk);
-        } else if let Some(body) = self.fetch_body_stream.get() {
+        if let Some(body) = self.fetch_body_stream.get() {
             body.enqueue_native(cx, chunk.to_vec());
         }
     }
@@ -547,10 +553,6 @@ impl Response {
     pub(crate) fn finish(&self, cx: &mut js::context::JSContext) {
         if let Some(body) = self.fetch_body_stream.get() {
             body.controller_close_native(cx);
-        }
-        let stream_consumer = self.stream_consumer.borrow_mut().take();
-        if let Some(stream_consumer) = stream_consumer {
-            stream_consumer.stream_end();
         }
     }
 }

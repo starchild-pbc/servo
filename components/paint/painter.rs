@@ -45,15 +45,15 @@ use webrender::{
     ShaderPrecacheFlags, Transaction, UploadMethod,
 };
 use webrender_api::units::{
-    DevicePixel, DevicePoint, LayoutPoint, LayoutRect, LayoutSize, LayoutTransform, LayoutVector2D,
-    WorldPoint,
+    DevicePixel, DevicePoint, LayoutPoint, LayoutRect, LayoutSize, LayoutVector2D, WorldPoint,
 };
 use webrender_api::{
     self, BuiltDisplayList, BuiltDisplayListDescriptor, ColorF, DirtyRect, DisplayListPayload,
     DocumentId, DynamicProperties, Epoch as WebRenderEpoch, ExternalScrollId, FontInstanceFlags,
-    FontInstanceKey, FontInstanceOptions, FontKey, FontVariation, ImageData, ImageKey,
-    NativeFontHandle, PipelineId as WebRenderPipelineId, PropertyBinding, ReferenceFrameKind,
-    RenderReasons, SampledScrollOffset, SpaceAndClipInfo, SpatialId, TransformStyle,
+    FontInstanceKey, FontInstanceOptions, FontInstancePlatformOptions, FontKey, FontVariation,
+    ImageData, ImageKey, NativeFontHandle, PipelineId as WebRenderPipelineId, PropertyBinding,
+    PropertyValue, ReferenceFrameKind, RenderReasons, SampledScrollOffset,
+    SpaceAndClipInfo, SpatialId, TransformStyle,
 };
 use wr_malloc_size_of::MallocSizeOfOps;
 
@@ -66,6 +66,28 @@ use crate::web_content_animation::WebContentAnimator;
 #[cfg(feature = "webgl")]
 use crate::webrender_external_images::WebGLExternalImages;
 use crate::webview_renderer::{PinchZoomResult, ScrollResult, UnknownWebView, WebViewRenderer};
+
+#[derive(Clone, Default)]
+struct PropertySampler {
+    transforms: Option<paint_api::rendering_context::ExternalTransformSampler>,
+    properties: Arc<std::sync::Mutex<DynamicProperties>>,
+}
+
+impl webrender::AsyncPropertySampler for PropertySampler {
+    fn register(&self) {}
+    fn deregister(&self) {}
+
+    fn sample(&self, _: DocumentId, _: Option<u64>) -> Vec<webrender::FrameMsg> {
+        let mut properties = self.properties.lock().unwrap().clone();
+        if let Some(sample) = &self.transforms {
+            properties.transforms.extend(sample());
+        }
+        vec![
+            webrender::FrameMsg::ResetDynamicProperties,
+            webrender::FrameMsg::AppendDynamicProperties(properties),
+        ]
+    }
+}
 
 /// A [`Painter`] is responsible for all of the painting to a particular [`RenderingContext`].
 /// This holds all of the WebRender specific data structures and state necessary for painting
@@ -129,9 +151,12 @@ pub(crate) struct Painter {
     /// for animated images, which only need to update their offset in the data.
     animation_image_cache: FxHashMap<ImageKey, Arc<Vec<u8>>>,
 
+    property_sampler: PropertySampler,
+
     /// A [`WebContentAnimator`] used to manage web content-derived animations. Currently this only
     /// manages blinking caret animations.
     web_content_animator: WebContentAnimator,
+
 }
 
 impl Drop for Painter {
@@ -227,6 +252,10 @@ impl Painter {
                 .expect("Unable to initialize WebRender worker pool."),
         ));
 
+        let property_sampler = PropertySampler {
+            transforms: rendering_context.external_transform_sampler(),
+            ..Default::default()
+        };
         let painter_id = PainterId::next();
         let (mut webrender_renderer, webrender_api_sender) = webrender::create_webrender_instance(
             webrender_gl.clone(),
@@ -255,6 +284,7 @@ impl Painter {
                 // This ensures that we can use the `PainterId` as the `IdNamespace`, which allows mapping
                 // from `FontKey`, `FontInstanceKey`, and `ImageKey` back to `PainterId`.
                 namespace_alloc_by_client: true,
+                sampler: Some(Box::new(property_sampler.clone())),
                 render_backend_hooks: Some(Box::new(BoostWebRenderThread)),
                 scene_builder_hooks: Some(Box::new(BoostWebRenderThread)),
                 shared_font_namespace: Some(painter_id.into()),
@@ -290,6 +320,7 @@ impl Painter {
             last_mouse_move_position: None,
             frame_delayer: Default::default(),
             animation_image_cache: FxHashMap::default(),
+            property_sampler,
             web_content_animator: WebContentAnimator::new(
                 paint.event_loop_waker.clone_box(),
                 (*timer_refresh_driver).clone(),
@@ -313,7 +344,12 @@ impl Painter {
             })
             .collect();
 
-        self.send_zoom_and_scroll_offset_updates(need_zoom, scroll_offset_updates);
+        let dynamic_properties_updated =
+            self.web_content_animator.update(&self.webview_renderers) || need_zoom;
+        self.maybe_send_scroll_and_dynamic_property_updates_transaction(
+            dynamic_properties_updated,
+            scroll_offset_updates,
+        );
 
         // A live native scroll animation only advances at frame starts, and
         // frame starts only happen while repaints are scheduled. A sub-pixel
@@ -327,18 +363,6 @@ impl Painter {
             .any(WebViewRenderer::has_ongoing_native_scroll_animation)
         {
             self.set_needs_repaint(RepaintReason::StartedFlinging);
-        }
-
-        if let Some(colors) = self.web_content_animator.update(&self.webview_renderers) {
-            let mut transaction = Transaction::new();
-            transaction.reset_dynamic_properties();
-            transaction.append_dynamic_properties(DynamicProperties {
-                transforms: Vec::new(),
-                floats: Vec::new(),
-                colors,
-            });
-            self.generate_frame(&mut transaction, RenderReasons::ANIMATED_PROPERTY);
-            self.send_transaction(transaction);
         }
     }
 
@@ -389,7 +413,8 @@ impl Painter {
             return false;
         }
 
-        !self.refresh_driver.wait_to_paint()
+        repaint_reason.contains(RepaintReason::ExternalTransform)
+            || !self.refresh_driver.wait_to_paint()
     }
 
     /// Returns true if any animation callbacks (ie `requestAnimationFrame`) are waiting for a response.
@@ -421,7 +446,12 @@ impl Painter {
     #[servo_tracing::instrument(skip_all)]
     pub(crate) fn render(&mut self, time_profiler_channel: &ProfilerChan) {
         let refresh_driver = self.refresh_driver.clone();
-        refresh_driver.notify_will_paint(self);
+        let compositor_only = self
+            .needs_repaint
+            .get()
+            .contains(RepaintReason::ExternalTransform)
+            && refresh_driver.wait_to_paint();
+        let notified_refresh_driver_observers = refresh_driver.notify_will_paint(self);
 
         if let Err(error) = self.rendering_context.make_current() {
             error!("Failed to make the rendering context current: {error:?}");
@@ -451,7 +481,16 @@ impl Painter {
 
         // We've painted the default target, which means that from the embedder's perspective,
         // the scene no longer needs to be repainted.
-        self.needs_repaint.set(RepaintReason::empty());
+        if compositor_only {
+            self.needs_repaint
+                .set(self.needs_repaint.get() - RepaintReason::ExternalTransform);
+        } else {
+            self.needs_repaint.set(RepaintReason::empty());
+        }
+
+        if !notified_refresh_driver_observers {
+            self.set_needs_repaint(RepaintReason::FrameStart);
+        }
 
         self.screenshot_taker.maybe_take_screenshots(self);
         self.send_pending_paint_metrics_messages_after_composite();
@@ -581,6 +620,26 @@ impl Painter {
                         ),
                     ));
                 }
+
+                let pending_container_timing = &mut pipeline.container_timing_candidates;
+                while let Some((epoch, ids)) = pending_container_timing.pop_front() {
+                    if epoch > current_epoch {
+                        pending_container_timing.push_front((epoch, ids));
+                        break;
+                    }
+                    #[cfg(feature = "tracing")]
+                    tracing::info!(
+                        name: "ContainerTiming",
+                        servo_profiling = true,
+                        paint_time = ?paint_time,
+                        count = ids.len(),
+                        pipeline_id = ?pipeline_id,
+                    );
+                    paint_metric_events.push((
+                        *pipeline_id,
+                        PaintMetricEvent::ContainerTiming(paint_time, ids),
+                    ));
+                }
             }
         }
 
@@ -594,7 +653,16 @@ impl Painter {
 
     /// Queue a new frame in the transaction and increase the pending frames count.
     pub(crate) fn generate_frame(&self, transaction: &mut Transaction, reason: RenderReasons) {
-        transaction.generate_frame(0, true /* present */, false /* tracked */, reason);
+        self.generate_frame_with_tracking(transaction, reason, false);
+    }
+
+    pub(crate) fn generate_frame_with_tracking(
+        &self,
+        transaction: &mut Transaction,
+        reason: RenderReasons,
+        tracked: bool,
+    ) {
+        transaction.generate_frame(0, true /* present */, tracked, reason);
         self.pending_frames.set(self.pending_frames.get() + 1);
     }
 
@@ -628,6 +696,34 @@ impl Painter {
             .send_transaction(self.webrender_document, transaction);
     }
 
+    /// Adds a reset operation that resets all dynamic properties in this WebRender instance,
+    /// and then adds all available dynamic properties (with their current values) to the
+    /// transaction. This resets the state of all dynamic WebRender properties.
+    fn add_dynamic_properties_to_transaction(&self, transaction: &mut Transaction) {
+        transaction.reset_dynamic_properties();
+        let colors = self.web_content_animator.values(&self.webview_renderers);
+        let transforms: Vec<_> = self
+            .webview_renderers
+            .values()
+            .filter_map(|webview_renderer| {
+                if webview_renderer.hidden() {
+                    return None;
+                }
+                Some(PropertyValue {
+                    key: webview_renderer.pinch_zoom_property_binding_key(),
+                    value: webview_renderer.root_transform(),
+                })
+            })
+            .collect();
+        let properties = DynamicProperties {
+            transforms,
+            floats: Vec::new(),
+            colors,
+        };
+        *self.property_sampler.properties.lock().unwrap() = properties.clone();
+        transaction.append_dynamic_properties(properties);
+    }
+
     /// Set the root pipeline for our WebRender scene to a display list that consists of an iframe
     /// for each visible top-level browsing context, applying a transformation on the root for
     /// pinch zoom, page zoom, and HiDPI scaling.
@@ -659,25 +755,17 @@ impl Painter {
                 continue;
             };
 
-            let pinch_zoom_transform = webview_renderer.pinch_zoom().transform().to_untyped();
-            let device_pixels_per_page_pixel_not_including_pinch_zoom = webview_renderer
-                .device_pixels_per_page_pixel_not_including_pinch_zoom()
-                .get();
-
-            let transform = LayoutTransform::scale(
-                device_pixels_per_page_pixel_not_including_pinch_zoom,
-                device_pixels_per_page_pixel_not_including_pinch_zoom,
-                1.0,
-            )
-            .then(&LayoutTransform::from_untyped(
-                &pinch_zoom_transform.to_3d(),
-            ));
+            let transform = webview_renderer.root_transform();
+            let property_binding = PropertyBinding::Binding(
+                webview_renderer.pinch_zoom_property_binding_key(),
+                transform,
+            );
 
             let webview_reference_frame = builder.push_reference_frame(
                 LayoutPoint::zero(),
                 root_reference_frame,
                 TransformStyle::Flat,
-                PropertyBinding::Value(transform),
+                property_binding,
                 ReferenceFrameKind::Transform {
                     is_2d_scale_translation: true,
                     should_snap: true,
@@ -706,6 +794,7 @@ impl Painter {
         // frame even though the epoch hasn't changed.
         transaction.set_display_list(WebRenderEpoch(0), built_display_list);
         self.update_transaction_with_all_scroll_offsets(transaction);
+        self.add_dynamic_properties_to_transaction(transaction);
     }
 
     /// Set the root pipeline for our WebRender scene to a display list that consists of an iframe
@@ -752,19 +841,20 @@ impl Painter {
         }
     }
 
-    fn send_zoom_and_scroll_offset_updates(
+    fn maybe_send_scroll_and_dynamic_property_updates_transaction(
         &mut self,
-        need_zoom: bool,
+        dynamic_properties_updated: bool,
         scroll_offset_updates: Vec<ScrollResult>,
     ) {
-        if !need_zoom && scroll_offset_updates.is_empty() {
+        if scroll_offset_updates.is_empty() && !dynamic_properties_updated {
             return;
         }
 
         let mut transaction = Transaction::new();
-        if need_zoom {
-            self.send_root_pipeline_display_list_in_transaction(&mut transaction);
+        if dynamic_properties_updated {
+            self.add_dynamic_properties_to_transaction(&mut transaction);
         }
+
         for update in scroll_offset_updates {
             transaction.set_scroll_offsets(
                 update.external_scroll_id,
@@ -775,7 +865,10 @@ impl Painter {
             );
         }
 
-        self.generate_frame(&mut transaction, RenderReasons::APZ);
+        self.generate_frame(
+            &mut transaction,
+            RenderReasons::ANIMATED_PROPERTY | RenderReasons::APZ,
+        );
         self.send_transaction(transaction);
     }
 
@@ -968,8 +1061,9 @@ impl Painter {
             return;
         };
         let (pinch_zoom_result, scroll_results) = webview_renderer.scroll_viewport_by_delta(delta);
-        self.send_zoom_and_scroll_offset_updates(
-            pinch_zoom_result == PinchZoomResult::DidPinchZoom,
+        let did_pinch_zoom = pinch_zoom_result == PinchZoomResult::DidPinchZoom;
+        self.maybe_send_scroll_and_dynamic_property_updates_transaction(
+            did_pinch_zoom,
             scroll_results,
         );
     }
@@ -1022,7 +1116,10 @@ impl Painter {
         let pipeline_id = display_list_info.pipeline_id;
         let details = webview_renderer.ensure_pipeline_details(pipeline_id.into());
 
-        details.install_new_scroll_tree(display_list_info.scroll_tree);
+        details.install_new_scroll_tree_and_iframes(
+            display_list_info.scroll_tree,
+            display_list_info.iframes,
+        );
         details.viewport_scale = Some(display_list_info.viewport_details.hidpi_scale_factor);
 
         let epoch = display_list_info.epoch.into();
@@ -1051,6 +1148,13 @@ impl Painter {
                 lcp_candidate,
                 display_list_info.paint_timing_info,
             ));
+        }
+
+        let container_timing_candidates = display_list_info.container_timing_candidates;
+        if !container_timing_candidates.is_empty() {
+            details
+                .container_timing_candidates
+                .push_back((epoch, container_timing_candidates));
         }
 
         details.animations.handle_new_display_list(
@@ -1205,9 +1309,10 @@ impl Painter {
         font_key: FontKey,
         size: f32,
         flags: FontInstanceFlags,
+        platform_options: FontInstancePlatformOptions,
         variations: Vec<FontVariation>,
     ) {
-        let variations = if pref!(layout_variable_fonts_enabled) {
+        let variations = if pref!(layout_css_font_variations_enabled) {
             variations
         } else {
             vec![]
@@ -1224,7 +1329,7 @@ impl Painter {
             font_key,
             size,
             Some(font_instance_options),
-            None,
+            Some(platform_options),
             variations,
         );
 
@@ -1268,6 +1373,7 @@ impl Painter {
         webview: Box<dyn WebViewTrait>,
         viewport_details: ViewportDetails,
     ) {
+        let property_binding_key = self.webrender_api.generate_property_binding_key();
         self.webview_renderers
             .entry(webview.id())
             .or_insert(WebViewRenderer::new(
@@ -1276,14 +1382,21 @@ impl Painter {
                 self.embedder_to_constellation_sender.clone(),
                 self.refresh_driver.clone(),
                 self.webrender_document,
+                property_binding_key,
             ));
     }
 
     pub(crate) fn remove_webview(&mut self, webview_id: WebViewId) {
-        if self.webview_renderers.remove(&webview_id).is_none() {
+        let Some(webview_renderer) = self.webview_renderers.remove(&webview_id) else {
             warn!("Tried removing unknown WebView: {webview_id:?}");
             return;
         };
+
+        let mut transaction = Transaction::new();
+        for pipeline_id in webview_renderer.pipelines.keys() {
+            transaction.remove_pipeline(pipeline_id.into());
+        }
+        self.send_transaction(transaction);
 
         self.send_root_pipeline_display_list();
     }
@@ -1471,12 +1584,7 @@ impl Painter {
             warn!("Handled input event for unknown webview: {webview_id}");
             return;
         };
-        webview_renderer.notify_input_event_handled(
-            &self.webrender_api,
-            &self.needs_repaint,
-            input_event_id,
-            result,
-        );
+        webview_renderer.notify_input_event_handled(&self.needs_repaint, input_event_id, result);
     }
 
     pub(crate) fn refresh_cursor(&self) {

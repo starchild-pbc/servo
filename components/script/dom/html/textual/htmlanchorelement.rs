@@ -10,16 +10,12 @@ use html5ever::{LocalName, Prefix, local_name};
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
 use net_traits::blob_url_store::UrlWithBlobClaim;
-use num_traits::ToPrimitive;
 use script_bindings::cell::DomRefCell;
-use servo_url::ServoUrl;
 use style::attr::AttrValue;
 use stylo_atoms::Atom;
 use stylo_dom::ElementState;
 
-use crate::dom::activation::Activatable;
 use crate::dom::bindings::codegen::Bindings::HTMLAnchorElementBinding::HTMLAnchorElementMethods;
-use crate::dom::bindings::codegen::Bindings::MouseEventBinding::MouseEventMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::{DomRoot, MutNullableDom};
@@ -28,17 +24,13 @@ use crate::dom::document::Document;
 use crate::dom::domtokenlist::DOMTokenList;
 use crate::dom::element::attributes::storage::AttrRef;
 use crate::dom::element::{AttributeMutation, Element, reflect_referrer_policy_attribute};
-use crate::dom::event::Event;
-use crate::dom::eventtarget::EventTarget;
 use crate::dom::html::htmlelement::HTMLElement;
-use crate::dom::html::htmlimageelement::HTMLImageElement;
 use crate::dom::html::links::htmlhyperlinkelementutils::{
     HyperlinkElement, HyperlinkElementTraits,
 };
-use crate::dom::html::links::relations::{LinkRelations, follow_hyperlink};
-use crate::dom::mouseevent::MouseEvent;
+use crate::dom::html::links::relations::LinkRelations;
+use crate::dom::node::Node;
 use crate::dom::node::virtualmethods::VirtualMethods;
-use crate::dom::node::{Node, NodeTraits};
 
 #[dom_struct]
 pub(crate) struct HTMLAnchorElement {
@@ -80,23 +72,15 @@ impl HTMLAnchorElement {
             proto,
         )
     }
-
-    /// Get the full URL of the `href` attribute of this `<a>` element, returning `None` if
-    /// the URL could not be joined with the `Document` URL.
-    pub(crate) fn full_href_url_for_user_interface(&self, no_gc: &NoGC) -> Option<ServoUrl> {
-        if !self.upcast::<Element>().has_attribute(&local_name!("href")) {
-            return None;
-        }
-        self.owner_document()
-            .base_url()
-            .join(&self.Href(no_gc))
-            .ok()
-    }
 }
 
 impl HyperlinkElement for HTMLAnchorElement {
     fn get_url(&self) -> &DomRefCell<Option<UrlWithBlobClaim>> {
         &self.url
+    }
+
+    fn relations(&self) -> LinkRelations {
+        self.relations.get()
     }
 }
 
@@ -132,9 +116,11 @@ impl VirtualMethods for HTMLAnchorElement {
         // > links must be created for the keywords of the rel attribute
         // > as defined for those keywords in the link types section.
         match *attr.local_name() {
-            local_name!("href") => self
-                .upcast::<Element>()
-                .set_state(ElementState::UNVISITED, !mutation.is_removal()),
+            local_name!("href") => self.upcast::<Element>().set_state(
+                cx.no_gc(),
+                ElementState::UNVISITED,
+                !mutation.is_removal(),
+            ),
             local_name!("rel") | local_name!("rev") => {
                 self.relations
                     .set(LinkRelations::for_element(self.upcast()));
@@ -337,52 +323,6 @@ impl HTMLAnchorElementMethods<crate::DomTypeHolder> for HTMLAnchorElement {
         reflect_referrer_policy_attribute(self.upcast::<Element>())
     }
 
-    // https://html.spec.whatwg.org/multipage/#dom-script-referrerpolicy
+    // https://html.spec.whatwg.org/multipage/#dom-a-referrerpolicy
     make_setter!(SetReferrerPolicy, "referrerpolicy");
-}
-
-impl Activatable for HTMLAnchorElement {
-    fn as_element(&self) -> &Element {
-        self.upcast::<Element>()
-    }
-
-    fn is_instance_activatable(&self) -> bool {
-        // https://html.spec.whatwg.org/multipage/#hyperlink
-        // "a [...] element[s] with an href attribute [...] must [..] create a
-        // hyperlink"
-        // https://html.spec.whatwg.org/multipage/#the-a-element
-        // "The activation behaviour of a elements *that create hyperlinks*"
-        self.as_element().has_attribute(&local_name!("href"))
-    }
-
-    /// <https://html.spec.whatwg.org/multipage/#the-a-element:activation-behaviour>
-    fn activation_behavior(
-        &self,
-        cx: &mut js::context::JSContext,
-        event: &Event,
-        target: &EventTarget,
-    ) {
-        let element = self.as_element();
-        let mouse_event = event.downcast::<MouseEvent>().unwrap();
-        let mut ismap_suffix = None;
-
-        // Step 1: If the target of the click event is an img element with an ismap attribute
-        // specified, then server-side image map processing must be performed.
-        if let Some(element) = target.downcast::<Element>() &&
-            target.is::<HTMLImageElement>() &&
-            element.has_attribute(&local_name!("ismap"))
-        {
-            let target_node = element.upcast::<Node>();
-            let rect = target_node.border_box().unwrap_or_default();
-            ismap_suffix = Some(format!(
-                "?{},{}",
-                mouse_event.ClientX().to_f32().unwrap() - rect.origin.x.to_f32_px(),
-                mouse_event.ClientY().to_f32().unwrap() - rect.origin.y.to_f32_px()
-            ))
-        }
-
-        // Step 2.
-        // TODO: Download the link is `download` attribute is set.
-        follow_hyperlink(cx, element, self.relations.get(), ismap_suffix);
-    }
 }

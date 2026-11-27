@@ -18,25 +18,25 @@ use std::rc::Rc;
 
 use dom_struct::dom_struct;
 use js::context::JSContext;
-use js::conversions::{ConversionResult, FromJSValConvertibleRc, ToJSValConvertible};
+use js::conversions::{ConversionResult, FromJSValConvertible, ToJSValConvertible};
 use js::gc::MutableHandleValue;
 use js::jsapi::{
     CallArgs, GetFunctionNativeReserved, Heap, JS_GetFunctionObject, JSContext as RawJSContext,
-    JSObject, PromiseState, PromiseUserInputEventHandlingState, RemoveRawValueRoot,
-    SetFunctionNativeReserved,
+    JSObject, PromiseState, PromiseUserInputEventHandlingState, SetFunctionNativeReserved,
 };
 use js::jsval::{Int32Value, JSVal, NullValue, ObjectValue, UndefinedValue};
 use js::realm::CurrentRealm;
 use js::rust::wrappers2::{
-    AddPromiseReactions, AddRawValueRoot, CallOriginalPromiseReject, CallOriginalPromiseResolve,
+    AddPromiseReactions, CallOriginalPromiseReject, CallOriginalPromiseResolve,
     GetPromiseIsHandled, GetPromiseState, IsPromiseObject, JS_ClearPendingException,
     JS_NewFunction, NewFunctionWithReserved, NewPromiseObject, RejectPromise, ResolvePromise,
     SetAnyPromiseIsHandled, SetPromiseUserInputEventHandlingState,
 };
-use js::rust::{HandleObject, HandleValue, MutableHandleObject, Runtime};
+use js::rust::{HandleObject, HandleValue, MutableHandleObject};
 use script_bindings::interfaces::{
     HeapTracedPromiseHelpers, PromiseHelpers, StackRootPromiseHelpers,
 };
+use script_bindings::permanent_root::PermanentRoot;
 use script_bindings::reflector::{DomObject, MutDomObject, Reflector};
 use script_bindings::settings_stack::run_a_script;
 
@@ -63,8 +63,12 @@ pub(crate) struct RootedPromise(Rc<(Promise, PermanentRoot)>);
 
 impl StackRootPromiseHelpers<crate::DomTypeHolder> for RootedPromise {
     type HeapTraced = TracedPromise;
+    type ThreadTrusted = TrustedPromise;
     fn to_traced(&self) -> TracedPromise {
         RootedPromise::to_traced(self)
+    }
+    fn to_trusted(&self) -> TrustedPromise {
+        TrustedPromise::new(self)
     }
 }
 
@@ -84,11 +88,11 @@ impl RootedPromise {
 
 impl From<&'_ RootedPromise> for TrustedPromise {
     fn from(promise: &'_ RootedPromise) -> Self {
-        TrustedPromise::new(promise.duplicate_unrooted())
+        TrustedPromise::new(promise)
     }
 }
 
-impl js::conversions::FromJSValConvertible for RootedPromise {
+impl FromJSValConvertible for RootedPromise {
     type Config = ();
 
     fn from_jsval(
@@ -103,7 +107,7 @@ impl js::conversions::FromJSValConvertible for RootedPromise {
         let mut realm = CurrentRealm::assert(cx);
         let global_scope = GlobalScope::from_current_realm(&mut realm);
 
-        let promise = Promise::new_resolved_rooted(cx, &global_scope, value);
+        let promise = Promise::new_resolved(cx, &global_scope, value);
         Ok(ConversionResult::Success(promise))
     }
 }
@@ -151,105 +155,54 @@ impl Deref for TracedPromise {
     }
 }
 
-/// A manual GC root that will exist until this PermanentRoot is dropped.
-#[derive(JSTraceable)] // TODO: remove this once this is no longer part of Promise.
-#[derive(Default, MallocSizeOf)]
-#[cfg_attr(crown, crown::unrooted_must_root_lint::allow_unrooted_interior)]
-/// Maintains a GC root for the contained value until this object is dropped.
-///
-/// # Safety
-/// The root (and the contained value) is only valid as long as this value
-/// is never moved after it is initialized. It should only be used inside
-/// of a container like Box or Rc and never extracted from it.
-struct PermanentRoot(#[ignore_malloc_size_of = "mozjs value"] Heap<JSVal>);
-
-impl PermanentRoot {
-    /// Add a GC root for the provided JS object.
-    ///
-    /// # Safety
-    /// - This method must only be called on a `PermanentRoot` that will not
-    ///   move for the remainder of its lifetime (e.g. inside of Box, Rc, etc.)
-    /// - This must only be called once per instance of `PermanentRoot`
-    #[expect(unsafe_code)]
-    unsafe fn init(&self, cx: &JSContext, object: HandleObject) {
-        self.0.set(ObjectValue(*object));
-        unsafe {
-            assert!(AddRawValueRoot(
-                cx,
-                self.0.get_unsafe(),
-                c"Promise::root".as_ptr(),
-            ));
-        }
-    }
-}
-
-impl Drop for PermanentRoot {
-    #[expect(unsafe_code)]
-    fn drop(&mut self) {
-        let js_root = self.0.get();
-        if js_root.is_undefined() {
-            return;
-        }
-        let object = js_root.to_object();
-        assert!(!object.is_null());
-        if let Some(cx) = Runtime::get() {
-            unsafe {
-                RemoveRawValueRoot(cx.as_ptr(), self.0.get_unsafe());
-            }
-        }
-    }
-}
-
 #[dom_struct]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::allow_unrooted_in_rc)]
 pub(crate) struct Promise {
     reflector: Reflector,
-    /// Since Promise values are natively reference counted without the knowledge of
-    /// the SpiderMonkey GC, an explicit root for the reflector is stored while any
-    /// native instance exists. This ensures that the reflector will never be GCed
-    /// while native code could still interact with its native representation.
-    /// FIXME(#47747) Deprecated and planned for removal.
-    permanent_js_root: Option<PermanentRoot>,
 }
 
 impl Promise {
-    /// Create a new [RootedPromise] associated with the provided global.
-    pub(crate) fn new_rooted(cx: &mut JSContext, global: &GlobalScope) -> RootedPromise {
-        let mut realm = enter_auto_realm(cx, global);
-        let cx = &mut realm.current_realm();
-        Promise::new_in_realm_rooted(cx)
+    /// Wrap a promise object in a [RootedPromise], or resolve a promise with another value.
+    #[expect(unsafe_code)]
+    pub(crate) fn resolve_or_wrap_promise(
+        cx: &mut JSContext,
+        value: HandleValue,
+        global: &GlobalScope,
+    ) -> RootedPromise {
+        rooted!(&in(cx) let mut object = ptr::null_mut::<JSObject>());
+        let is_promise = if value.is_object() {
+            object.set(value.to_object());
+            // SAFETY: The value is an object and is rooted by `object`.
+            unsafe { IsPromiseObject(object.handle()) }
+        } else {
+            false
+        };
+        if is_promise {
+            Self::new_with_js_promise(cx, object.handle())
+        } else {
+            Self::new_resolved(cx, global, value.get())
+        }
     }
 
-    /// Create a new [Promise] associated with the provided global.
-    ///
-    /// **Deprecated:** Use [Promise::new_rooted] instead.
-    pub(crate) fn new(cx: &mut JSContext, global: &GlobalScope) -> Rc<Promise> {
+    /// Create a new [RootedPromise] associated with the provided global.
+    #[expect(clippy::new_ret_no_self)]
+    pub(crate) fn new(cx: &mut JSContext, global: &GlobalScope) -> RootedPromise {
         let mut realm = enter_auto_realm(cx, global);
         let cx = &mut realm.current_realm();
         Promise::new_in_realm(cx)
     }
 
-    /// Create a new [Promise] associated with the provided realm.
-    pub(crate) fn new_in_realm(current_realm: &mut CurrentRealm) -> Rc<Promise> {
+    /// Create a new [RootedPromise] associated with the provided realm.
+    pub(crate) fn new_in_realm(current_realm: &mut CurrentRealm) -> RootedPromise {
         let cx = current_realm.deref_mut();
         rooted!(&in(cx) let mut obj = ptr::null_mut::<JSObject>());
         Promise::create_js_promise(cx, obj.handle_mut());
         Promise::new_with_js_promise(cx, obj.handle())
     }
 
-    /// Create a new [RootedPromise] associated with the provided realm.
-    ///
-    /// **Deprecated:** Use [Promise::new_in_realm_rooted] instead.
-    pub(crate) fn new_in_realm_rooted(current_realm: &mut CurrentRealm) -> RootedPromise {
-        let cx = current_realm.deref_mut();
-        rooted!(&in(cx) let mut obj = ptr::null_mut::<JSObject>());
-        Promise::create_js_promise(cx, obj.handle_mut());
-        Promise::new_with_js_promise_rooted(cx, obj.handle())
-    }
-
     /// Create a new [RootedPromise] wrapping the same underlying [Promise].
     pub(crate) fn duplicate(&self, cx: &JSContext) -> RootedPromise {
-        Promise::new_with_js_promise_rooted(cx, self.reflector().get_jsobject())
+        Promise::new_with_js_promise(cx, self.reflector().get_jsobject())
     }
 
     #[expect(unsafe_code)]
@@ -257,7 +210,6 @@ impl Promise {
     fn duplicate_unrooted(&self) -> Rc<Promise> {
         let promise = Promise {
             reflector: Reflector::new(),
-            permanent_js_root: None,
         };
         let promise = Rc::new(promise);
         unsafe {
@@ -266,46 +218,23 @@ impl Promise {
         promise
     }
 
-    /// Create a new [Promise] wrapping the provided JS object.
-    /// Panics if the provided object is not a JS promise.
-    ///
-    /// **Deprecated:** Use [Promise::new_with_js_promise_rooted] instead.
-    #[expect(unsafe_code)]
-    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
-    pub(crate) fn new_with_js_promise(cx: &JSContext, obj: HandleObject) -> Rc<Promise> {
-        unsafe {
-            assert!(IsPromiseObject(obj));
-        }
-        let promise = Promise {
-            reflector: Reflector::new(),
-            permanent_js_root: Some(PermanentRoot::default()),
-        };
-        let promise = Rc::new(promise);
-        unsafe {
-            promise.init_reflector_without_associated_memory(obj.get());
-            promise.permanent_js_root.as_ref().unwrap().init(cx, obj);
-        }
-        promise
-    }
-
     /// Create a new [RootedPromise] wrapping the provided JS object.
     /// Panics if the provided object is not a JS promise.
     #[expect(unsafe_code)]
     #[cfg_attr(crown, expect(crown::unrooted_must_root))]
-    pub(crate) fn new_with_js_promise_rooted(cx: &JSContext, obj: HandleObject) -> RootedPromise {
+    pub(crate) fn new_with_js_promise(cx: &JSContext, obj: HandleObject) -> RootedPromise {
         unsafe {
             assert!(IsPromiseObject(obj));
         }
         let promise = Promise {
             reflector: Reflector::new(),
-            permanent_js_root: None,
         };
         let promise = Rc::new((promise, PermanentRoot::default()));
         unsafe {
             promise
                 .0
                 .init_reflector_without_associated_memory(obj.get());
-            promise.1.init(cx, obj);
+            promise.1.init(cx, *obj, c"Promise::root");
         }
         RootedPromise(promise)
     }
@@ -335,73 +264,39 @@ impl Promise {
     }
 
     #[expect(unsafe_code)]
-    fn new_resolved_shared<F, T>(
+    fn new_with_settled_value(
         cx: &mut JSContext,
         global: &GlobalScope,
         value: impl ToJSValConvertible,
-        constructor: F,
-    ) -> T
-    where
-        F: for<'a, 'b> Fn(&'a JSContext, HandleObject<'b>) -> T,
-    {
+        settle_fn: unsafe fn(&mut JSContext, HandleValue) -> *mut JSObject,
+    ) -> RootedPromise {
         let mut realm = enter_auto_realm(cx, global);
         let cx = &mut realm.current_realm();
         rooted!(&in(cx) let mut rval = UndefinedValue());
         value.to_jsval(cx, rval.handle_mut());
-        rooted!(&in(cx) let p = unsafe { CallOriginalPromiseResolve(cx, rval.handle()) });
+        rooted!(&in(cx) let p = unsafe { settle_fn(cx, rval.handle()) });
         assert!(!p.handle().is_null());
-        constructor(cx, p.handle())
+        Promise::new_with_js_promise(cx, p.handle())
     }
 
-    /// Create a new [Promise] associated with the provided global,
+    /// Create a new [RootedPromise] associated with the provided global,
     /// resolved with the provided value.
-    ///
-    /// **Deprecated:** Use [Promise::new_resolved_rooted] instead.
     pub(crate) fn new_resolved(
         cx: &mut JSContext,
         global: &GlobalScope,
         value: impl ToJSValConvertible,
-    ) -> Rc<Promise> {
-        Self::new_resolved_shared(cx, global, value, Promise::new_with_js_promise)
-    }
-
-    /// Create a new [RootedPromise] associated with the provided global,
-    /// resolved with the provided value.
-    pub(crate) fn new_resolved_rooted(
-        cx: &mut JSContext,
-        global: &GlobalScope,
-        value: impl ToJSValConvertible,
     ) -> RootedPromise {
-        Self::new_resolved_shared(cx, global, value, Promise::new_with_js_promise_rooted)
-    }
-
-    #[expect(unsafe_code)]
-    fn new_rejected_shared<F, T>(
-        cx: &mut JSContext,
-        global: &GlobalScope,
-        value: impl ToJSValConvertible,
-        constructor: F,
-    ) -> T
-    where
-        F: for<'a, 'b> Fn(&'a JSContext, HandleObject<'b>) -> T,
-    {
-        let mut realm = enter_auto_realm(cx, global);
-        let cx = &mut realm.current_realm();
-        rooted!(&in(cx) let mut rval = UndefinedValue());
-        value.to_jsval(cx, rval.handle_mut());
-        rooted!(&in(cx) let p = unsafe { CallOriginalPromiseReject(cx, rval.handle()) });
-        assert!(!p.handle().is_null());
-        constructor(cx, p.handle())
+        Promise::new_with_settled_value(cx, global, value, CallOriginalPromiseResolve)
     }
 
     /// Create a new [RootedPromise] associated with the provided global,
     /// rejected with the provided value.
-    pub(crate) fn new_rejected_rooted(
+    pub(crate) fn new_rejected(
         cx: &mut JSContext,
         global: &GlobalScope,
         value: impl ToJSValConvertible,
     ) -> RootedPromise {
-        Self::new_rejected_shared(cx, global, value, Promise::new_with_js_promise_rooted)
+        Promise::new_with_settled_value(cx, global, value, CallOriginalPromiseReject)
     }
 
     pub(crate) fn resolve_native<T>(&self, cx: &mut JSContext, val: &T)
@@ -596,23 +491,6 @@ fn create_native_handler_function(
         SetFunctionNativeReserved(obj.get(), SLOT_NATIVEHANDLER, &ObjectValue(*holder));
         SetFunctionNativeReserved(obj.get(), SLOT_NATIVEHANDLER_TASK, &Int32Value(task as i32));
         obj.get()
-    }
-}
-
-impl FromJSValConvertibleRc for Promise {
-    fn from_jsval(
-        cx: &mut JSContext,
-        value: HandleValue,
-    ) -> Result<ConversionResult<Rc<Promise>>, ()> {
-        if value.get().is_null() {
-            return Ok(ConversionResult::Failure(c"null not allowed".into()));
-        }
-
-        let mut realm = CurrentRealm::assert(cx);
-        let global_scope = GlobalScope::from_current_realm(&mut realm);
-
-        let promise = Promise::new_resolved(cx, &global_scope, value);
-        Ok(ConversionResult::Success(promise))
     }
 }
 
@@ -815,7 +693,7 @@ pub(crate) fn wait_for_all_promise(
     promises: Vec<RootedPromise>,
 ) -> RootedPromise {
     // Let promise be a new promise of type Promise<sequence<T>> in realm.
-    let promise = Promise::new_rooted(cx, global);
+    let promise = Promise::new(cx, global);
     let success_promise = promise.clone();
     let failure_promise = promise.clone();
 
@@ -841,15 +719,10 @@ pub(crate) fn wait_for_all_promise(
 impl PromiseHelpers<crate::DomTypeHolder> for Promise {
     type StackRoot = RootedPromise;
     type HeapTraced = TracedPromise;
+    type ThreadTrusted = TrustedPromise;
 
-    fn new_in_realm(
-        cx: &mut CurrentRealm,
-    ) -> Rc<<crate::DomTypeHolder as script_bindings::DomTypes>::Promise> {
+    fn new_in_realm(cx: &mut CurrentRealm) -> RootedPromise {
         Promise::new_in_realm(cx)
-    }
-
-    fn new_in_realm_rooted(cx: &mut CurrentRealm) -> RootedPromise {
-        Promise::new_in_realm_rooted(cx)
     }
 
     fn reject_error(&self, cx: &mut js::context::JSContext, error: script_bindings::error::Error) {
@@ -866,5 +739,17 @@ impl PromiseHelpers<crate::DomTypeHolder> for Promise {
 
     fn resolve_native<T: ToJSValConvertible>(&self, cx: &mut JSContext, val: &T) {
         self.resolve_native(cx, val);
+    }
+
+    fn reject_native<T: ToJSValConvertible>(&self, cx: &mut JSContext, val: &T) {
+        self.reject_native(cx, val);
+    }
+
+    fn is_fulfilled(&self) -> bool {
+        self.is_fulfilled()
+    }
+
+    fn new(cx: &mut JSContext, global: &GlobalScope) -> RootedPromise {
+        Promise::new(cx, global)
     }
 }

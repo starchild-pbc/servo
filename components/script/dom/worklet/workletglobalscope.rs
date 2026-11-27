@@ -4,20 +4,24 @@
 
 #![cfg_attr(crown, allow(crown::jscontext_first_arg))]
 
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crossbeam_channel::Sender;
+#[cfg(feature = "devtools")]
 use devtools_traits::ScriptToDevtoolsControlMsg;
 use dom_struct::dom_struct;
 use embedder_traits::ScriptToEmbedderChan;
 use js::context::JSContext;
 use net_traits::ResourceThreads;
 use net_traits::image_cache::ImageCache;
+use net_traits::request::UpgradeInsecureNavigations;
 use profile_traits::{mem, time};
 use script_bindings::cell::DomRefCell;
 use script_traits::Painter;
+#[cfg(feature = "devtools")]
 use servo_base::generic_channel::GenericCallback;
 use servo_base::id::PipelineId;
 use servo_constellation_traits::ScriptToConstellationSender;
@@ -38,9 +42,9 @@ use crate::dom::testworkletglobalscope::TestWorkletGlobalScope;
 use crate::dom::webgpu::identityhub::IdentityHub;
 use crate::dom::worklet::WorkletExecutor;
 use crate::messaging::MainThreadScriptMsg;
-use crate::modules::script_module::{ModuleRequest, ModuleStatus};
 use crate::realms::enter_auto_realm;
 use crate::runtime::job_queue::job_queue_microtask_checkpoint;
+use crate::scripting::script_module::{ModuleRequest, ModuleStatus};
 use crate::tasks::task::TaskCanceller;
 use crate::tasks::task_manager::TaskManager;
 
@@ -132,6 +136,7 @@ impl WorkletGlobalScope {
 
         Self {
             globalscope: GlobalScope::new_inherited(
+                #[cfg(feature = "devtools")]
                 init.devtools_chan.clone(),
                 init.mem_profiler_chan.clone(),
                 init.time_profiler_chan.clone(),
@@ -144,6 +149,7 @@ impl WorkletGlobalScope {
                 #[cfg(feature = "webgpu")]
                 init.gpu_id_hub.clone(),
                 inherited_secure_context,
+                init.inherited_upgrade_insecure_navigations_set.clone(),
                 false,
             ),
             base_url,
@@ -225,12 +231,17 @@ impl From<&Window> for WorkletGlobalScopeInit {
             storage_threads: global_scope.storage_threads().clone(),
             mem_profiler_chan: global_scope.mem_profiler_chan().clone(),
             time_profiler_chan: global_scope.time_profiler_chan().clone(),
+            #[cfg(feature = "devtools")]
             devtools_chan: global_scope.devtools_chan().cloned(),
             script_to_constellation_sender: global_scope.script_to_constellation_chan().sender,
             to_embedder_sender: global_scope.script_to_embedder_chan().clone(),
             image_cache: global_scope.image_cache(),
             #[cfg(feature = "webgpu")]
             gpu_id_hub: global_scope.wgpu_id_hub(),
+            inherited_upgrade_insecure_navigations_set: window
+                .as_global_scope()
+                .upgrade_insecure_navigations_set()
+                .clone(),
         }
     }
 }
@@ -249,6 +260,7 @@ pub(crate) struct WorkletGlobalScopeInit {
     /// Channel to the time profiler
     pub(crate) time_profiler_chan: time::ProfilerChan,
     /// Channel to devtools
+    #[cfg(feature = "devtools")]
     pub(crate) devtools_chan: Option<GenericCallback<ScriptToDevtoolsControlMsg>>,
     /// Messages to send to the Embedder
     pub(crate) to_embedder_sender: ScriptToEmbedderChan,
@@ -258,6 +270,8 @@ pub(crate) struct WorkletGlobalScopeInit {
     #[cfg(feature = "webgpu")]
     pub(crate) gpu_id_hub: Arc<IdentityHub>,
     pub(crate) script_to_constellation_sender: ScriptToConstellationSender,
+    /// <https://w3c.github.io/webappsec-upgrade-insecure-requests/#upgrade-insecure-navigations-set>
+    pub(crate) inherited_upgrade_insecure_navigations_set: HashSet<UpgradeInsecureNavigations>,
 }
 
 /// <https://drafts.css-houdini.org/worklets/#worklet-global-scope-type>

@@ -18,7 +18,7 @@ use crate::assert::assert_in_script;
 use crate::conversions::DerivedFrom;
 use crate::dom::UnrootedDom;
 use crate::inheritance::Castable;
-use crate::reflector::{DomObject, MutDomObject};
+use crate::reflector::{DomObject, HasPrototype, MutDomObject, PrototypeInitializer};
 use crate::trace::trace_reflector;
 
 /// A rooted value.
@@ -83,7 +83,26 @@ where
     T: DomObject,
 {
     fn stable_trace_object(&self) -> *const dyn JSTraceable {
-        unsafe { self.ptr.as_ref().reflector() }
+        // The trace hook for MaybeUnreflectedDom can be called before the
+        // reflector has been initialized in the contained object. Since we still
+        // want to treat the fields of the object as reachable, we explicitly trace
+        // the object's fields in that case. Otherwise, we only need to trace the
+        // reflector so the object's trace hook will be invoked automatically.
+        #[repr(transparent)]
+        struct MaybeUnreflectedStackRoot<T>(T);
+        unsafe impl<T> JSTraceable for MaybeUnreflectedStackRoot<T>
+        where
+            T: DomObject,
+        {
+            unsafe fn trace(&self, tracer: *mut JSTracer) {
+                if self.0.reflector().get_jsobject().is_null() {
+                    unsafe { self.0.trace(tracer) };
+                } else {
+                    unsafe { self.0.reflector().trace(tracer) }
+                }
+            }
+        }
+        unsafe { &*(self.ptr.as_ptr() as *const T as *const MaybeUnreflectedStackRoot<T>) }
     }
 }
 
@@ -231,23 +250,21 @@ pub struct MaybeUnreflectedDom<T> {
 
 impl<T> MaybeUnreflectedDom<T>
 where
-    T: DomObject,
+    T: DomObject + PrototypeInitializer + HasPrototype,
 {
     /// Create a new MaybeUnreflectedDom value from the given boxed DOM object.
-    ///
-    /// # Safety
-    /// TODO: unclear why this is marked unsafe.
-    pub unsafe fn from_box(value: Box<T>) -> Self {
+    pub fn from_box(mut value: Box<T>) -> Self {
+        value.set_proto_id(T::PROTOTYPE_ID);
         Self {
             ptr: Box::leak(value).into(),
         }
     }
 
     /// Create a new MaybeUnreflectedDom value from the given RCed DOM object.
-    ///
-    /// # Safety
-    /// TODO: unclear why this is marked unsafe.
-    pub unsafe fn from_rc(value: Rc<T>) -> Self {
+    pub fn from_rc(mut value: Rc<T>) -> Self {
+        Rc::get_mut(&mut value)
+            .expect("Could not set reflector")
+            .set_proto_id(T::PROTOTYPE_ID);
         Self {
             ptr: ptr::NonNull::new(Rc::into_raw(value) as *mut T).unwrap(),
         }
@@ -386,9 +403,9 @@ pub struct RootCollection {
 impl RootCollection {
     /// Create an empty collection of roots
     #[expect(clippy::new_without_default)]
-    pub const fn new() -> RootCollection {
+    pub fn new() -> RootCollection {
         RootCollection {
-            roots: UnsafeCell::new(vec![]),
+            roots: UnsafeCell::new(Vec::with_capacity(256)),
         }
     }
 
@@ -424,7 +441,7 @@ impl RootCollection {
     }
 }
 
-thread_local!(pub static STACK_ROOTS: RootCollection = const { RootCollection::new() });
+thread_local!(static STACK_ROOTS: RootCollection =  RootCollection::new());
 
 /// SM Callback that traces the rooted reflectors
 ///
@@ -448,7 +465,7 @@ where
     T: JSTraceable + DomObject,
 {
     /// Returns the slice of `T` references.
-    fn r(&self) -> &[&T];
+    fn as_ref_slice(&self) -> &[&T];
 }
 
 impl<T> DomSlice<T> for [Dom<T>]
@@ -456,7 +473,7 @@ where
     T: JSTraceable + DomObject,
 {
     #[inline]
-    fn r(&self) -> &[&T] {
+    fn as_ref_slice(&self) -> &[&T] {
         let _ = mem::transmute::<Dom<T>, &T>;
         unsafe { &*(self as *const [Dom<T>] as *const [&T]) }
     }

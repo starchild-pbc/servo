@@ -8,10 +8,11 @@ use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::Duration;
 
+use accesskit::ActionRequest;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 pub use embedder_traits::*;
 use env_logger::Builder as EnvLoggerBuilder;
-use fonts::SystemFontService;
+use fonts::{SystemFontService, SystemFontServiceProxy};
 #[cfg(all(
     feature = "multiprocess",
     not(target_os = "windows"),
@@ -55,7 +56,7 @@ use script::ServiceWorkerManager;
 use servo_background_hang_monitor::HangMonitorRegister;
 use servo_base::generic_channel::{GenericCallback, GenericSender, RoutedReceiver, SendError};
 pub use servo_base::id::WebViewId;
-use servo_base::id::{EMBEDDER_PIPELINE_NAMESPACE_ID, PipelineNamespace};
+use servo_base::id::{EMBEDDER_PIPELINE_NAMESPACE_ID, PipelineId, PipelineNamespace};
 #[cfg(feature = "bluetooth")]
 use servo_bluetooth::BluetoothThreadFactory;
 #[cfg(feature = "bluetooth")]
@@ -101,6 +102,7 @@ use webxr::WebXrRegistry;
 use crate::clipboard_delegate::StringRequest;
 #[cfg(feature = "gamepad")]
 use crate::gamepad_delegate::{GamepadHapticEffectRequest, GamepadHapticEffectRequestType};
+use crate::geolocation_delegate::{PositionRequest, PositionWatch};
 use crate::javascript_evaluator::JavaScriptEvaluator;
 use crate::network_manager::NetworkManager;
 use crate::proxies::ConstellationProxy;
@@ -113,7 +115,10 @@ use crate::webview_delegate::{
     FilePicker, NavigationRequest, PermissionRequest, ProtocolHandlerRegistration, WebResourceLoad,
 };
 
-#[cfg(feature = "media-gstreamer")]
+#[cfg(all(
+    feature = "media-gstreamer",
+    not(any(target_os = "android", target_env = "ohos"))
+))]
 mod media_platform {
     use servo_media_gstreamer::GStreamerBackend;
 
@@ -122,6 +127,8 @@ mod media_platform {
     #[cfg(any(windows, target_os = "macos"))]
     pub fn init() {
         ServoMedia::init_with_backend(|| {
+            use servo_media::BackendInit;
+
             let mut plugin_dir = std::env::current_exe().unwrap();
             plugin_dir.pop();
 
@@ -131,12 +138,16 @@ mod media_platform {
 
             let plugin_list = crate::gstreamer_plugins::gstreamer_plugins();
             match GStreamerBackend::init_with_plugins(plugin_dir, &plugin_list) {
-                Ok(b) => b,
-                Err(e) => {
-                    log::error!("Error initializing GStreamer: {:?}", e);
-                    std::process::exit(1);
+                Ok(backend) => return backend,
+                Err(error) => {
+                    log::warn!(
+                        "Error initializing GStreamer: {error:?}. \
+                        Trying fallback initialization."
+                    );
                 },
             }
+
+            GStreamerBackend::init()
         });
     }
 
@@ -146,7 +157,7 @@ mod media_platform {
     }
 }
 
-#[cfg(all(not(feature = "media-gstreamer"), target_env = "ohos"))]
+#[cfg(target_env = "ohos")]
 mod media_platform {
     use servo_media_ohos::OhosBackend;
 
@@ -156,7 +167,10 @@ mod media_platform {
     }
 }
 
-#[cfg(all(not(feature = "media-gstreamer"), not(target_env = "ohos")))]
+#[cfg(all(
+    not(target_env = "ohos"),
+    not(all(feature = "media-gstreamer", not(target_os = "android")))
+))]
 mod media_platform {
     use super::ServoMedia;
     pub fn init() {
@@ -269,6 +283,9 @@ struct ServoInner {
     pending_handled_input_events: RefCell<Vec<PendingHandledInputEvent>>,
     /// An [`EventLoopWaker`] used to wake up the main embedder event loop.
     event_loop_waker: Box<dyn EventLoopWaker>,
+    /// Geolocation watches that have been handed to a GeolocationDelegate grouped by the pipeline
+    /// that asked for them.
+    geolocation_watches: RefCell<FxHashMap<PipelineId, Vec<GeolocationWatchId>>>,
 }
 
 impl ServoInner {
@@ -277,6 +294,34 @@ impl ServoInner {
             .borrow()
             .get(&id)
             .and_then(WebView::from_weak_handle)
+    }
+
+    /// Forget a geolocation watch, returning whether we were still tracking it.
+    fn untrack_geolocation_watch(&self, watch_id: &GeolocationWatchId) -> bool {
+        let mut watches = self.geolocation_watches.borrow_mut();
+        let Some(pipeline_watches) = watches.get_mut(&watch_id.pipeline_id) else {
+            return false;
+        };
+        let Some(index) = pipeline_watches.iter().position(|id| id == watch_id) else {
+            return false;
+        };
+        pipeline_watches.swap_remove(index);
+        if pipeline_watches.is_empty() {
+            watches.remove(&watch_id.pipeline_id);
+        }
+        true
+    }
+
+    /// Tell the GeolocationDelegate to stop a watch, if we still believe it to be running.
+    fn stop_geolocation_watch(&self, watch_id: &GeolocationWatchId) {
+        if !self.untrack_geolocation_watch(watch_id) {
+            return;
+        }
+        if let Some(webview) = self.get_webview_handle(watch_id.webview_id) {
+            webview
+                .geolocation_delegate()
+                .stop_watch(webview.clone(), watch_id);
+        }
     }
 
     #[servo_tracing::instrument(level = "debug", skip_all)]
@@ -598,7 +643,7 @@ impl ServoInner {
                     webview.set_cursor(cursor);
                 }
             },
-            EmbedderMsg::NewFavicon(webview_id, image) => {
+            EmbedderMsg::SetFavicon(webview_id, image) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     webview.set_favicon(image);
                 }
@@ -638,10 +683,10 @@ impl ServoInner {
                         .request_permission(webview, permission_request);
                 }
             },
-            EmbedderMsg::RequestWakeLockPermission(webview_id, callback, type_) => {
+            EmbedderMsg::RequestPermission(webview_id, requested_feature, callback) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     let permission_request = PermissionRequest {
-                        requested_feature: PermissionFeature::ScreenWakeLock(type_),
+                        requested_feature,
                         allow_deny_request: AllowOrDenyRequest::new_from_callback(
                             callback,
                             AllowOrDeny::Deny,
@@ -652,6 +697,30 @@ impl ServoInner {
                         .delegate()
                         .request_permission(webview, permission_request);
                 }
+            },
+            EmbedderMsg::RequestGeolocationPosition(webview_id, options, result_sender) => {
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    webview.geolocation_delegate().request_position(
+                        webview.clone(),
+                        PositionRequest::new(result_sender, options),
+                    );
+                }
+            },
+            EmbedderMsg::StartGeolocationWatch(watch_id, options, result_sender) => {
+                if let Some(webview) = self.get_webview_handle(watch_id.webview_id) {
+                    self.geolocation_watches
+                        .borrow_mut()
+                        .entry(watch_id.pipeline_id)
+                        .or_default()
+                        .push(watch_id.clone());
+                    webview.geolocation_delegate().start_watch(
+                        webview.clone(),
+                        PositionWatch::new(watch_id, result_sender, options),
+                    );
+                }
+            },
+            EmbedderMsg::StopGeolocationWatch(watch_id) => {
+                self.stop_geolocation_watch(&watch_id);
             },
             EmbedderMsg::OnDevtoolsStarted(port, token) => match port {
                 Ok(port) => self
@@ -725,9 +794,18 @@ impl ServoInner {
                     None => self.delegate.borrow().show_console_message(level, message),
                 }
             },
-            EmbedderMsg::ShowEmbedderControl(control_id, position, embedder_control_request) => {
+            EmbedderMsg::ShowEmbedderControl(control_id, rect, embedder_control_request) => {
                 if let Some(webview) = self.get_webview_handle(control_id.webview_id) {
-                    webview.show_embedder_control(control_id, position, embedder_control_request);
+                    let device_rect = self
+                        .paint
+                        .borrow()
+                        .map_pipeline_rect_to_device_rect(control_id.webview_id, rect)
+                        .unwrap_or_default();
+                    webview.show_embedder_control(
+                        control_id,
+                        device_rect.to_i32(),
+                        embedder_control_request,
+                    );
                 }
             },
             EmbedderMsg::HideEmbedderControl(control_id) => {
@@ -779,9 +857,9 @@ impl ServoInner {
                     warn!("Failed to respond to GetScreenMetrics: {error}");
                 }
             },
-            EmbedderMsg::AccessibilityTreeUpdate(webview_id, tree_update, epoch) => {
+            EmbedderMsg::AccessibilityTreeUpdate(webview_id, tree_update, bindings, epoch) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
-                    webview.process_accessibility_tree_update(tree_update, epoch);
+                    webview.process_accessibility_tree_update(tree_update, &bindings, epoch);
                 }
             },
         }
@@ -813,23 +891,6 @@ impl ServoInner {
             ConstellationToEmbedderMsg::WebViewClosed(webview_id) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     webview.delegate().notify_closed(webview);
-                }
-            },
-            ConstellationToEmbedderMsg::WebViewFocused(webview_id, focus_result) => {
-                if focus_result {
-                    for id in self.webviews.borrow().keys() {
-                        if let Some(webview) = self.get_webview_handle(*id) {
-                            let focused = webview.id() == webview_id;
-                            webview.set_focused(focused);
-                        }
-                    }
-                }
-            },
-            ConstellationToEmbedderMsg::WebViewBlurred => {
-                for id in self.webviews.borrow().keys() {
-                    if let Some(webview) = self.get_webview_handle(*id) {
-                        webview.set_focused(false);
-                    }
                 }
             },
             ConstellationToEmbedderMsg::FinishJavaScriptEvaluation(evaluation_id, result) => {
@@ -881,6 +942,17 @@ impl ServoInner {
                         .notify_crashed(webview, reason, backtrace);
                 }
             },
+            ConstellationToEmbedderMsg::PipelineExited(pipeline_id) => {
+                let orphaned = self
+                    .geolocation_watches
+                    .borrow()
+                    .get(&pipeline_id)
+                    .cloned()
+                    .unwrap_or_default();
+                for watch_id in orphaned {
+                    self.stop_geolocation_watch(&watch_id);
+                }
+            },
             ConstellationToEmbedderMsg::MediaSessionEvent(webview_id, media_session_event) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     webview
@@ -902,6 +974,12 @@ impl Drop for ServoInner {
         }
     }
 }
+
+#[cfg(feature = "devtools")]
+type DevtoolsMessage = devtools_traits::DevtoolsControlMsg;
+
+#[cfg(not(feature = "devtools"))]
+type DevtoolsMessage = ();
 
 /// An in-process handle to a `Servo` instance. Cloning the handle does not create a new instance
 /// of `Servo`.
@@ -964,14 +1042,14 @@ impl Servo {
         );
         let mem_profiler_chan = profile_mem::Profiler::create();
 
-        let devtools_sender = if pref!(devtools_server_enabled) {
-            Some(devtools::start_server(
+        let mut devtools_sender: Option<Sender<DevtoolsMessage>> = None;
+        #[cfg(feature = "devtools")]
+        if pref!(devtools_server_enabled) {
+            devtools_sender = Some(devtools::start_server(
                 embedder_proxy.clone(),
                 mem_profiler_chan.clone(),
             ))
-        } else {
-            None
-        };
+        }
 
         // Important that this call is done in a single-threaded fashion, we
         // can't defer it after `create_constellation` has started.
@@ -1026,6 +1104,7 @@ impl Servo {
             paint_proxy,
             time_profiler_chan,
             mem_profiler_chan,
+            #[cfg(feature = "devtools")]
             devtools_sender,
             protocols,
             public_resource_threads.clone(),
@@ -1048,6 +1127,7 @@ impl Servo {
             network_manager: Rc::new(RefCell::new(NetworkManager::new(
                 public_resource_threads.clone(),
                 private_resource_threads.clone(),
+                constellation_proxy.clone(),
             ))),
             site_data_manager: SiteDataManager::new(
                 public_resource_threads,
@@ -1068,6 +1148,7 @@ impl Servo {
             _js_engine_setup: js_engine_setup,
             pending_handled_input_events: Default::default(),
             event_loop_waker,
+            geolocation_watches: Default::default(),
         }))
     }
 
@@ -1131,6 +1212,19 @@ impl Servo {
 
     pub fn site_data_manager(&self) -> &SiteDataManager {
         &self.0.site_data_manager
+    }
+
+    /// When an [`ActionRequest`] is received from AccessKit, forward it to the appropriate document
+    /// to fulfill the action in the request.
+    ///
+    /// For example, if an AccessKit adapter sends a request for an [`accesskit::Action::Click`]
+    /// with a particular [`accesskit::TreeId`] and [`accesskit::NodeId`], determine which document
+    /// contains the tree matching the [`accesskit::TreeId`] and forward the [`ActionRequest`]
+    /// there, so that it can find the appropriate node to take the click action on.
+    pub fn forward_accessibility_action(&self, action_request: ActionRequest) {
+        self.0.constellation_proxy.send(
+            EmbedderToConstellationMessage::ForwardAccessibilityAction(action_request),
+        );
     }
 
     pub(crate) fn paint<'a>(&'a self) -> Ref<'a, Paint> {
@@ -1234,7 +1328,9 @@ fn create_constellation(
     paint_proxy: PaintProxy,
     time_profiler_chan: time::ProfilerChan,
     mem_profiler_chan: mem::ProfilerChan,
-    devtools_sender: Option<Sender<devtools_traits::DevtoolsControlMsg>>,
+    #[cfg(feature = "devtools")] devtools_sender: Option<
+        Sender<devtools_traits::DevtoolsControlMsg>,
+    >,
     protocols: Arc<ProtocolRegistry>,
     public_resource_threads: ResourceThreads,
     private_resource_threads: ResourceThreads,
@@ -1251,18 +1347,16 @@ fn create_constellation(
 
     let privileged_urls = protocols.privileged_urls();
 
-    let system_font_service = Arc::new(
-        SystemFontService::spawn(
-            paint_proxy.cross_process_paint_api.clone(),
-            mem_profiler_chan.clone(),
-        )
-        .to_proxy(),
-    );
+    let system_font_service = SystemFontServiceProxy::new(&SystemFontService::spawn(
+        paint_proxy.cross_process_paint_api.clone(),
+        mem_profiler_chan.clone(),
+    ));
 
     let initial_state = InitialConstellationState {
         paint_proxy,
         embedder_proxy,
         constellation_to_embedder_proxy,
+        #[cfg(feature = "devtools")]
         devtools_sender,
         #[cfg(feature = "bluetooth")]
         bluetooth_thread,

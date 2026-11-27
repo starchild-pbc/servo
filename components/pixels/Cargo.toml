@@ -25,9 +25,20 @@ webrender_api = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true, features = ["html_reports"] }
+rand = { workspace = true }
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "load_from_memory"
+path = "benches/load_from_memory.rs"
+harness = false
+
+[[bench]]
+name = "premultiply_inplace"
+path = "benches/premultiply_inplace.rs"
+harness = false
 
 [[bench]]
 name = "unmultiply_inplace"

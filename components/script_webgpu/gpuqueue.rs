@@ -25,15 +25,16 @@ use script_bindings::codegen::GenericUnionTypes::{
     ImageBitmapOrImageDataOrHTMLImageElementOrHTMLVideoElementOrHTMLCanvasElementOrOffscreenCanvas as GPUCopyExternalImageSource,
     RangeEnforcedUnsignedLongSequenceOrGPUExtent3DDict as GPUExtent3D,
 };
+use script_bindings::dom::MutNullableDom;
 use script_bindings::error::{Error, Fallible};
 use script_bindings::interfaces::{GlobalScopeHelpers, PromiseHelpers};
 use script_bindings::reflector::{DomGlobalGeneric, Reflector, reflect_dom_object_with_wrap};
 use script_bindings::root::DomRoot;
+use script_bindings::routed_promise::RoutedPromiseListener;
 use servo_base::generic_channel::GenericSharedMemory;
 use webgpu_traits::{COPY_BUFFER_ALIGNMENT, TextureFormat, WebGPU, WebGPUQueue, WebGPURequest};
 
 use crate::JSTraceable;
-use crate::dom::bindings::root::Dom;
 use crate::dom::bindings::str::USVString;
 use crate::gpubuffer::GPUBuffer;
 use crate::gpucommandbuffer::GPUCommandBuffer;
@@ -42,16 +43,15 @@ use crate::gpudevice::GPUDevice;
 use crate::traits::{
     Equivalence, HtmlCanvasElementTrait, HtmlImageElementTrait, ImageBitmapTrait, ImageDataTrait,
     OffscreenCanvasTrait, OriginIsCleanTrait, WebGPUHTMLVideoTrait, WebGPUPromise,
-    WebGPUPromiseCallbackTrait, WebGPURootedPromiseTrait,
+    WebGPUPromiseCallbackTrait,
 };
 
 #[dom_struct]
 pub struct GPUQueue<D: DomTypes> {
     reflector_: Reflector,
-    #[ignore_malloc_size_of = "defined in webgpu"]
     #[no_trace]
     channel: WebGPU,
-    device: DomRefCell<Option<Dom<GPUDevice<D>>>>,
+    device: MutNullableDom<GPUDevice<D>>,
     label: DomRefCell<USVString>,
     #[no_trace]
     queue: WebGPUQueue,
@@ -62,7 +62,7 @@ impl<D: Equivalence> GPUQueue<D> {
         GPUQueue {
             channel,
             reflector_: Reflector::new(),
-            device: DomRefCell::new(None),
+            device: MutNullableDom::new(None),
             label: DomRefCell::new(USVString::default()),
             queue,
         }
@@ -75,17 +75,17 @@ impl<D: Equivalence> GPUQueue<D> {
         queue: WebGPUQueue,
     ) -> DomRoot<Self> {
         reflect_dom_object_with_wrap::<D, _, _>(
+            cx,
             Box::new(GPUQueue::new_inherited(channel, queue)),
             global,
-            cx,
             GPUQueueWrap::<D>,
         )
     }
 }
 
 impl<D: Equivalence> GPUQueue<D> {
-    pub(crate) fn set_device(&self, no_gc: &NoGC, device: &GPUDevice<D>) {
-        *self.device.safe_borrow_mut(no_gc) = Some(Dom::from_ref(device));
+    pub(crate) fn set_device(&self, device: &GPUDevice<D>) {
+        self.device.set(Some(device));
     }
 
     pub(crate) fn id(&self) -> WebGPUQueue {
@@ -120,7 +120,7 @@ where
         self.channel
             .0
             .send(WebGPURequest::Submit {
-                device_id: self.device.borrow().as_ref().unwrap().id().0,
+                device_id: self.device.get().unwrap().id().0,
                 queue_id: self.queue.0,
                 command_buffers,
             })
@@ -178,7 +178,7 @@ where
             &get_buffer_source_slice(&data, cx.no_gc())[byte_start..byte_end],
         );
         if let Err(e) = self.channel.0.send(WebGPURequest::WriteBuffer {
-            device_id: self.device.borrow().as_ref().unwrap().id().0,
+            device_id: self.device.get().unwrap().id().0,
             queue_id: self.queue.0,
             buffer_id: buffer.id().0,
             buffer_offset,
@@ -217,7 +217,7 @@ where
         let final_data = GenericSharedMemory::from_bytes(bytes);
 
         if let Err(e) = self.channel.0.send(WebGPURequest::WriteTexture {
-            device_id: self.device.borrow().as_ref().unwrap().id().0,
+            device_id: self.device.get().unwrap().id().0,
             queue_id: self.queue.0,
             texture_cv,
             data_layout: texture_layout,
@@ -277,7 +277,9 @@ where
         let (source_image_width, source_image_height) = match source_image {
             GPUCopyExternalImageSource::ImageBitmap(inner) => (inner.Width(), inner.Height()),
             GPUCopyExternalImageSource::ImageData(inner) => (inner.Width(), inner.Height()),
-            GPUCopyExternalImageSource::HTMLImageElement(inner) => (inner.Width(), inner.Height()),
+            GPUCopyExternalImageSource::HTMLImageElement(inner) => {
+                (inner.Width(cx), inner.Height(cx))
+            },
             GPUCopyExternalImageSource::HTMLVideoElement(inner) => (inner.Width(), inner.Height()),
             GPUCopyExternalImageSource::HTMLCanvasElement(inner) => (inner.Width(), inner.Height()),
             GPUCopyExternalImageSource::OffscreenCanvas(inner) => {
@@ -285,13 +287,13 @@ where
             },
         };
         // source.origin.x + copySize.width must be ≤ the width of sourceImage.
-        if !(source_origin.x + copy_size.width <= source_image_width) {
+        if !(source_origin.x.saturating_add(copy_size.width) <= source_image_width) {
             return Err(Error::Operation(Some(
                 "Source origin x + copy width exceeds source image width".to_string(),
             )));
         }
         // source.origin.y + copySize.height must be ≤ the height of sourceImage.
-        if !(source_origin.y + copy_size.height <= source_image_height) {
+        if !(source_origin.y.saturating_add(copy_size.height) <= source_image_height) {
             return Err(Error::Operation(Some(
                 "Source origin y + copy height exceeds source image height".to_string(),
             )));
@@ -376,14 +378,14 @@ where
                 },
                 target_snapshot_format,
             );
-            snapshot.to_shared()
+            snapshot.into_shared()
         });
         // 8. Issue the subsequent steps on the Device timeline of this.
         if let Err(e) = self
             .channel
             .0
             .send(WebGPURequest::CopyExternalImageToTexture {
-                device_id: self.device.borrow().as_ref().unwrap().id().0,
+                device_id: self.device.get().unwrap().id().0,
                 queue_id: self.queue.0,
                 usable_source: usable_snapshot,
                 destination: destination_tex_info,
@@ -408,7 +410,7 @@ where
         cx: &mut JSContext,
     ) -> <D::Promise as PromiseHelpers<D>>::StackRoot {
         let global = self.global_from_reflector();
-        let promise = <D::Promise as PromiseHelpers<D>>::StackRoot::new_rooted(cx, &global);
+        let promise = D::Promise::new(cx, &global);
         let callback = promise.callback_promise_dom_manipulation_task_source(self);
 
         if let Err(e) = self
@@ -422,5 +424,16 @@ where
             warn!("QueueOnSubmittedWorkDone failed with {e}")
         }
         promise
+    }
+}
+
+impl<D: Equivalence> RoutedPromiseListener<D, ()> for GPUQueue<D> {
+    fn handle_response(
+        &self,
+        cx: &mut js::context::JSContext,
+        _response: (),
+        promise: &<D::Promise as PromiseHelpers<D>>::StackRoot,
+    ) {
+        promise.resolve_native(cx, &());
     }
 }

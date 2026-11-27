@@ -41,6 +41,7 @@ impl webrender_api::RenderNotifier for RenderNotifier {
             self.painter_id,
             document_id,
             frame_ready_params.render,
+            frame_ready_params.tracked,
         ));
     }
 }

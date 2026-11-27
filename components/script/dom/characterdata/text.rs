@@ -77,7 +77,9 @@ impl TextMethods<crate::DomTypeHolder> for Text {
         let length = cdata.Length();
         // Step 2: If offset is greater than length, then throw an "IndexSizeError" DOMException.
         if offset > length {
-            return Err(Error::IndexSize(None));
+            return Err(Error::IndexSize(Some(
+                "Offset is greater than the node's length".into(),
+            )));
         }
         // Step 3: Let count be length − offset.
         let count = length - offset;
@@ -133,6 +135,6 @@ impl TextMethods<crate::DomTypeHolder> for Text {
         // > The assignedSlot getter steps are to return the result of
         // > find a slot given this and with the open flag set.
         rooted!(&in(cx) let slottable = Slottable(Dom::from_ref(self.upcast::<Node>())));
-        slottable.find_a_slot(cx.no_gc(), true)
+        Some(slottable.find_a_slot(cx.no_gc(), true)?.as_rooted())
     }
 }

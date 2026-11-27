@@ -9,6 +9,7 @@ use fonts::{
     FallbackFontSelectionOptions, FontContext, FontDescriptor, FontFamilyDescriptor,
     FontSearchScope, fallback_font_families,
 };
+use icu_locale_core::subtags::Language;
 use net_traits::image_cache::FontResolver;
 use resvg::usvg::{Font, FontFamily, FontStretch, FontStyle, fontdb};
 use rustc_hash::FxHashMap;
@@ -74,9 +75,9 @@ impl SvgFontResolver {
             let Ok(data_and_index) = font_ref.font_data_and_index() else {
                 continue;
             };
-            let ids = Arc::make_mut(database).load_font_source(fontdb::Source::Binary(
-                data_and_index.data.as_ipc_shared_memory(),
-            ));
+            let ids = Arc::make_mut(database).load_font_source(fontdb::Source::Binary(Arc::new(
+                data_and_index.data.clone(),
+            )));
 
             if let Some(id) = ids.get(data_and_index.index as usize).copied() {
                 self.font_id_cache.lock().unwrap().insert(font.clone(), id);
@@ -181,11 +182,9 @@ impl FontResolver for SvgFontResolver {
                 return Some(*font_id);
             }
         }
-        let fallback_options = FallbackFontSelectionOptions::new(
-            character,
-            None,
-            icu_locale_core::subtags::Language::UNKNOWN,
-        );
+        let fallback_options =
+            FallbackFontSelectionOptions::new(character, None, Language::UNKNOWN);
+
         for family in fallback_font_families(fallback_options) {
             let family = FontFamilyDescriptor::new(
                 SingleFontFamily::FamilyName(FamilyName {
@@ -213,7 +212,7 @@ impl FontResolver for SvgFontResolver {
                 };
 
                 let ids = Arc::make_mut(database).load_font_source(fontdb::Source::Binary(
-                    data_and_index.data.as_ipc_shared_memory(),
+                    Arc::new(data_and_index.data.clone()),
                 ));
 
                 let Some(id) = ids.get(data_and_index.index as usize) else {

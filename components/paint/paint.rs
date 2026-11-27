@@ -15,8 +15,8 @@ use bitflags::bitflags;
 use crossbeam_channel::Sender;
 use dpi::PhysicalSize;
 use embedder_traits::{
-    EventLoopWaker, InputEventAndId, InputEventId, InputEventResult, ScreenshotCaptureError,
-    Scroll, ShutdownState, ViewportDetails, WebViewPoint, WebViewRect,
+    EventLoopWaker, InputEventAndId, InputEventId, InputEventResult, PipelineRect,
+    ScreenshotCaptureError, Scroll, ShutdownState, ViewportDetails, WebViewPoint, WebViewRect,
 };
 use euclid::{Scale, Size2D};
 use image::RgbaImage;
@@ -50,7 +50,7 @@ use webgl::webgl_thread::WebGLContextBusyMap;
 #[cfg(feature = "webgpu")]
 use webgpu::canvas_context::WebGpuExternalImageMap;
 use webrender::{CaptureBits, MemoryReport};
-use webrender_api::units::{DevicePixel, DevicePoint};
+use webrender_api::units::{DevicePixel, DevicePoint, DeviceRect};
 use webrender_api::{FontInstanceKey, FontKey, ImageKey};
 #[cfg(feature = "webxr")]
 use webxr::WebXrRegistry;
@@ -186,6 +186,9 @@ bitflags! {
         const StartedFlinging = 1 << 4;
         /// A blinking text caret requires a redraw.
         const BlinkingCaret = 1 << 5;
+        /// The observers of the refresh driver wait for a paint after the next frame start.
+        const FrameStart = 1 << 6;
+        const ExternalTransform = 1 << 7;
     }
 }
 
@@ -215,11 +218,13 @@ impl Paint {
 
         // Create the WebXR main thread.
         #[cfg(feature = "webxr")]
-        let webxr_main_thread = webxr::MainThreadRegistry::new(
+        let mut webxr_main_thread = webxr::MainThreadRegistry::new(
             state.event_loop_waker.clone(),
             webxr_layer_grand_manager,
         )
         .expect("Failed to create WebXR device registry");
+        #[cfg(feature = "webxr")]
+        webxr_main_thread.register_fallback(webxr::inline::InlineDiscovery);
 
         #[cfg(feature = "webgl")]
         let webgl_paint = WebGLPaint {
@@ -279,9 +284,8 @@ impl Paint {
             warn!("The rendering context has no surfman connection, WebGL will be unavailable");
             return painter_id;
         };
-        let Ok(adapter) = connection.create_adapter().inspect_err(|error| {
-            warn!("Could not create a surfman adapter, WebGL will be unavailable: {error:?}")
-        }) else {
+        let Some(adapter) = rendering_context.adapter() else {
+            warn!("Could not retrieve surfman adapter, WebGL will be unavailable");
             return painter_id;
         };
 
@@ -509,6 +513,11 @@ impl Paint {
                     }
                 }
             },
+            PaintMessage::ResolveExternalTransform(webview_id, name, sender) => {
+                let id = self.maybe_painter(webview_id.into())
+                    .and_then(|painter| painter.rendering_context.external_transform_id(&name));
+                let _ = sender.send(id);
+            },
             PaintMessage::GenerateImageKey(webview_id, result_sender) => {
                 self.handle_generate_image_key(webview_id, result_sender);
             },
@@ -550,13 +559,21 @@ impl Paint {
                 font_key,
                 size,
                 flags,
+                platform_options,
                 variations,
             ) => {
                 debug_assert!(painter_id == font_key.into());
                 debug_assert!(painter_id == font_instance_key.into());
 
                 if let Some(mut painter) = self.maybe_painter_mut(painter_id) {
-                    painter.add_font_instance(font_instance_key, font_key, size, flags, variations);
+                    painter.add_font_instance(
+                        font_instance_key,
+                        font_key,
+                        size,
+                        flags,
+                        platform_options,
+                        variations,
+                    );
                 }
             },
             PaintMessage::RemoveFonts(painter_id, keys, instance_keys) => {
@@ -660,6 +677,9 @@ impl Paint {
                     painter.notify_pipeline_exited(webview_id, pipeline_id, pipeline_exit_source);
                 }
             },
+            PaintMessage::ResolveExternalTransform(_, _, sender) => {
+                let _ = sender.send(None);
+            },
             PaintMessage::GenerateImageKey(webview_id, result_sender) => {
                 self.handle_generate_image_key(webview_id, result_sender);
             },
@@ -740,6 +760,18 @@ impl Paint {
         self.painter(webview_id.into()).page_zoom(webview_id)
     }
 
+    pub fn request_external_transform_frame(&self, webview_id: WebViewId) {
+        let mut painter = self.painter_mut(webview_id.into());
+        let mut transaction = webrender::Transaction::new();
+        transaction.skip_scene_builder();
+        painter.generate_frame_with_tracking(
+            &mut transaction,
+            webrender_api::RenderReasons::ANIMATED_PROPERTY,
+            true,
+        );
+        painter.send_transaction(transaction);
+    }
+
     /// Render the WebRender scene to the active `RenderingContext`.
     pub fn render(&self, webview_id: WebViewId) {
         self.painter_mut(webview_id.into())
@@ -759,9 +791,12 @@ impl Paint {
         // when calling `handle_new_webrender_frame_ready`.
         let mut saw_webrender_frame_ready_for_painter = HashMap::new();
         messages.retain(|message| match message {
-            PaintMessage::NewWebRenderFrameReady(painter_id, _document_id, need_repaint) => {
+            PaintMessage::NewWebRenderFrameReady(painter_id, _document_id, need_repaint, tracked) => {
                 if let Some(painter) = self.maybe_painter(*painter_id) {
                     painter.decrement_pending_frames();
+                    if *tracked {
+                        painter.set_needs_repaint(RepaintReason::ExternalTransform);
+                    }
                     *saw_webrender_frame_ready_for_painter
                         .entry(*painter_id)
                         .or_insert(*need_repaint) |= *need_repaint;
@@ -975,5 +1010,19 @@ impl Paint {
             .collect();
 
         let _ = result_sender.send((font_keys, font_instance_keys));
+    }
+
+    /// Map the given [`PipelineRect`] into the device coordinates relative to the WebView origin,
+    /// returning `None` if the pipeline isn't known or active.
+    pub fn map_pipeline_rect_to_device_rect(
+        &self,
+        webview_id: WebViewId,
+        pipeline_rect: PipelineRect,
+    ) -> Option<DeviceRect> {
+        Some(
+            self.maybe_painter(webview_id.into())?
+                .webview_renderer(webview_id)?
+                .map_rect_to_device_pixel(pipeline_rect.pipeline_id, pipeline_rect.rect),
+        )
     }
 }

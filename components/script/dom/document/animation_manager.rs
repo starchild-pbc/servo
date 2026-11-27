@@ -17,9 +17,10 @@ use layout_api::AnimatingImages;
 use libc::c_void;
 use paint_api::ImageUpdate;
 use parking_lot::RwLock;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
+use script_bindings::domstring::TracedDOMString;
 use script_bindings::refcounted::Trusted;
 use serde::{Deserialize, Serialize};
 use servo_base::id::PipelineId;
@@ -30,8 +31,10 @@ use style::animation::{
 };
 use style::dom::OpaqueNode;
 use style::selector_parser::PseudoElement;
+use stylo_atoms::Atom;
 use timers::TimerId;
 
+use crate::dom::NodeFlags;
 use crate::dom::animationevent::AnimationEvent;
 use crate::dom::bindings::codegen::Bindings::AnimationEventBinding::AnimationEventInit;
 use crate::dom::bindings::codegen::Bindings::EventBinding::EventInit;
@@ -170,8 +173,11 @@ impl AnimationManager {
 
     /// Cancel animations for the given node, if any exist.
     pub(crate) fn cancel_animations_for_node(&self, node: &Node) {
-        let opaque_node = node.to_opaque();
+        if !node.get_flag(NodeFlags::HAS_EVER_ANIMATED) {
+            return;
+        }
 
+        let opaque_node = node.to_opaque();
         let animation_keys = [
             AnimationSetKey::new_for_non_pseudo(opaque_node),
             AnimationSetKey::new_for_pseudo(opaque_node, PseudoElement::Before),
@@ -287,7 +293,7 @@ impl AnimationManager {
     fn root_nodes_with_newly_animating_images(&self) {
         let mut rooted_nodes = self.rooted_image_nodes.borrow_mut();
         for opaque_node in self.animating_images.read().node_to_state_map.keys() {
-            root_node(&mut rooted_nodes, *opaque_node);
+            root_node_and_mark_as_having_animated(&mut rooted_nodes, *opaque_node);
         }
     }
 
@@ -493,7 +499,7 @@ impl AnimationManager {
     /// immediately after a restyle, to ensure that these addresses are still valid.
     fn root_newly_animating_dom_nodes(
         &self,
-        sets: &FxHashMap<AnimationSetKey, ElementAnimationSet>,
+        sets: &style::FxHashMap<AnimationSetKey, ElementAnimationSet>,
     ) {
         let mut rooted_nodes = self.rooted_animation_nodes.borrow_mut();
         for (key, set) in sets.iter() {
@@ -505,18 +511,20 @@ impl AnimationManager {
             if set.animations.iter().any(|animation| animation.is_new) ||
                 set.transitions.iter().any(|transition| transition.is_new)
             {
-                root_node(&mut rooted_nodes, opaque_node);
+                root_node_and_mark_as_having_animated(&mut rooted_nodes, opaque_node);
             }
         }
     }
 
     // Unroot any nodes that we have rooted but are no longer tracking animations for.
-    fn unroot_unused_nodes(&self, sets: &FxHashMap<AnimationSetKey, ElementAnimationSet>) {
+    fn unroot_unused_nodes(&self, sets: &style::FxHashMap<AnimationSetKey, ElementAnimationSet>) {
         let pending_events = self.pending_events.borrow();
-        let nodes: FxHashSet<OpaqueNode> = sets.keys().map(|key| key.node).collect();
-        self.rooted_animation_nodes.borrow_mut().retain(|node, _| {
-            nodes.contains(&node.0) || pending_events.iter().any(|event| event.node == node.0)
-        });
+        let nodes: style::FxHashSet<OpaqueNode> = sets.keys().map(|key| key.node).collect();
+        let pending_nodes: style::FxHashSet<OpaqueNode> =
+            pending_events.iter().map(|event| event.node).collect();
+        self.rooted_animation_nodes
+            .borrow_mut()
+            .retain(|node, _| nodes.contains(&node.0) || pending_nodes.contains(&node.0));
     }
 
     fn add_transition_event(
@@ -603,7 +611,7 @@ impl AnimationManager {
                 event_type,
                 node: key.node,
                 pseudo_element: key.pseudo_element,
-                property_or_animation_name: animation.name.to_string(),
+                property_or_animation_name: animation.name.clone(),
                 elapsed_time,
             });
     }
@@ -665,7 +673,7 @@ impl AnimationManager {
             };
 
             let property_or_animation_name =
-                DOMString::from(event.property_or_animation_name.clone());
+                TracedDOMString::from(event.property_or_animation_name).root();
             let pseudo_element = event
                 .pseudo_element
                 .map_or_else(DOMString::new, |pseudo_element| {
@@ -763,14 +771,15 @@ pub(crate) struct TransitionOrAnimationEvent {
     pub(crate) pseudo_element: Option<PseudoElement>,
     /// The name of the property that is transitioning (in the case of a transition)
     /// or the name of the animation (in the case of an animation).
-    pub(crate) property_or_animation_name: String,
+    #[no_trace]
+    pub(crate) property_or_animation_name: Atom,
     /// The elapsed time property to send with this transition event.
     pub(crate) elapsed_time: f64,
 }
 
 /// Inserts [opaque_node] into [rooted_nodes], if it isn't already present. This should be
 /// called immediately after a restyle, to ensure that these addresses are still valid.
-fn root_node(
+fn root_node_and_mark_as_having_animated(
     rooted_nodes: &mut FxHashMap<NoTrace<OpaqueNode>, Dom<Node>>,
     opaque_node: OpaqueNode,
 ) {
@@ -779,6 +788,8 @@ fn root_node(
         // SAFETY: This should be safe as this method is run directly after layout,
         // which should not remove any nodes.
         let address = UntrustedNodeAddress(opaque_node.0 as *const c_void);
-        unsafe { Dom::from_ref(&*from_untrusted_node_address(address)) }
+        let node = unsafe { DomRoot::from_ref(&*from_untrusted_node_address(address)) };
+        node.set_flag(NodeFlags::HAS_EVER_ANIMATED, true);
+        node.as_traced()
     });
 }
