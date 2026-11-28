@@ -45,8 +45,8 @@ use js::rust::{
     CustomAutoRooterGuard, HandleObject, HandleValue, MutableHandleObject, MutableHandleValue,
 };
 use layout_api::{
-    AccessibilityActionRequest, AxesOverflow, BoxAreaType, CSSPixelRectVec, ContainerTimingRecord,
-    FragmentType, HitTestFlags, LCPCandidate, Layout, LayoutImageDestination, PendingImage,
+    AccessibilityActionRequest, AccessibilityDamage, AxesOverflow, BoxAreaType, CSSPixelRectVec,
+    ContainerTimingRecord, FragmentType, HitTestFlags, LCPCandidate, Layout, LayoutImageDestination, PendingImage,
     PendingImageState, PendingRasterizationImage, PhysicalSides, QueryMsg, ReflowGoal,
     ReflowPhasesRun, ReflowRequest, ReflowRequestAccessibility, ReflowRequestRestyle,
     ReflowStatistics, RestyleReason, ScrollContainerQueryFlags, ScrollContainerResponse,
@@ -2882,6 +2882,17 @@ impl Window {
         let Some(reflow_result) = self.layout.borrow_mut().reflow(reflow) else {
             return Default::default();
         };
+
+        if !should_update_accessibility_tree &&
+            document.accessibility_active() &&
+            reflow_result.reflow_phases_run.intersects(
+                ReflowPhasesRun::RanLayout | ReflowPhasesRun::BuiltStackingContextTree,
+            ) &&
+            let Some(root) = document.GetDocumentElement()
+        {
+            root.upcast::<Node>()
+                .add_pending_accessibility_damage(cx.no_gc(), AccessibilityDamage::Layout);
+        }
 
         self.handle_accessibility_actions(reflow_result.pending_accessibility_actions, cx);
 
