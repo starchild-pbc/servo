@@ -231,6 +231,14 @@ impl WebViewRenderer {
         None
     }
 
+    pub(crate) fn clear_released_scroll(&mut self, id: ExternalScrollId) -> bool {
+        self.touch_handler.stop_released_scroll_for_node(id);
+        self.pending_scroll_zoom_events.retain(|event| {
+            !matches!(event, ScrollZoomEvent::NativeScroll(action) if action.target.external_scroll_id == id)
+        });
+        self.visual_scroll_offsets.remove(&id).is_some()
+    }
+
     pub(crate) fn visual_scroll_offset(
         &self,
         external_scroll_id: ExternalScrollId,
@@ -1055,7 +1063,7 @@ impl WebViewRenderer {
                 ScrollType::InputEvents,
             );
 
-        let visual_offset = if action.finished {
+        let visual_offset = if action.finished || action.visual_offset == bounded_offset {
             self.visual_scroll_offsets
                 .remove(&target.external_scroll_id);
             bounded_offset

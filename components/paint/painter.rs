@@ -1020,6 +1020,7 @@ impl Painter {
             return;
         };
 
+        let was_overscrolled = webview_renderer.clear_released_scroll(external_scroll_id);
         let pipeline_id = pipeline_id.into();
         let Some(pipeline_details) = webview_renderer.pipelines.get_mut(&pipeline_id) else {
             return;
@@ -1032,6 +1033,13 @@ impl Painter {
                 offset,
                 ScrollType::Script,
             )
+            .or_else(|| {
+                if was_overscrolled {
+                    pipeline_details.scroll_tree.scroll_offset(external_scroll_id)
+                } else {
+                    None
+                }
+            })
         else {
             // The renderer should be fully up-to-date with script at this point and script
             // should never try to scroll to an invalid location.

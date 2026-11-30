@@ -646,6 +646,18 @@ impl TouchHandler {
         }
     }
 
+    pub(crate) fn stop_released_scroll_for_node(&mut self, id: ExternalScrollId) {
+        if self.try_get_current_touch_sequence().is_some_and(|sequence| {
+            matches!(sequence.state,
+                PendingScrollAnimation { target, .. } | ScrollingAnimation { target, .. }
+                if target.external_scroll_id == id
+            )
+        }) {
+            self.remove_touch_sequence(self.current_sequence_id);
+            self.observing_frames_for_native_scroll.set(false);
+        }
+    }
+
     pub(crate) fn stop_native_scroll_animation_if_needed(&mut self) {
         let current_sequence_id = self.current_sequence_id;
         let Some(touch_sequence) = self.try_get_current_touch_sequence_mut() else {
@@ -1262,6 +1274,22 @@ mod native_scroll_spring_tests {
                 .take_pending_touch_move_actions(interrupted)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_script_scroll_supersedes_only_its_own_pending_animation() {
+        let (mut handler, id) = overscroll_then_release();
+        let PendingScrollAnimation { target, .. } = handler.get_touch_sequence(id).state else {
+            panic!("expected a pending spring");
+        };
+        handler.stop_released_scroll_for_node(ExternalScrollId(2, target.pipeline_id.into()));
+        assert!(matches!(
+            handler.get_touch_sequence(id).state,
+            PendingScrollAnimation { .. }
+        ));
+        handler.stop_released_scroll_for_node(target.external_scroll_id);
+        assert!(handler.take_pending_touch_move_actions(id).is_empty());
+        assert!(handler.get_touch_sequence_mut(id).is_none());
     }
 
     #[test]
