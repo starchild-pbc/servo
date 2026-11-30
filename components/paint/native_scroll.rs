@@ -99,7 +99,14 @@ pub(crate) fn move_scroll_tracking(
     touch_position: f64,
     time: f64,
 ) -> ScrollMove {
-    move_scroll_tracking_using(state, touch_position, time, tracked_scroll_offset, true)
+    move_scroll_tracking_using(
+        state,
+        touch_position,
+        time,
+        tracked_scroll_offset,
+        MINIMUM_TRACKING_FOR_DRAG,
+        true,
+    )
 }
 
 pub(super) fn move_scroll_tracking_using(
@@ -107,6 +114,7 @@ pub(super) fn move_scroll_tracking_using(
     touch_position: f64,
     time: f64,
     offset_for_drag: impl FnOnce(f64, f64, f64) -> f64,
+    drag_threshold: f64,
     update_velocity_window: bool,
 ) -> ScrollMove {
     if !state.tracking {
@@ -117,7 +125,7 @@ pub(super) fn move_scroll_tracking_using(
     }
 
     let touch_delta = touch_position - state.start_touch_position;
-    if !state.dragging && touch_delta.abs() >= MINIMUM_TRACKING_FOR_DRAG {
+    if !state.dragging && touch_delta.abs() >= drag_threshold {
         return ScrollMove {
             state: ScrollTracking {
                 dragging: true,

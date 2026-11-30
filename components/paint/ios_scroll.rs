@@ -8,6 +8,7 @@ use super::native_scroll::{
     scroll_release_velocity, should_track_scroll_release,
 };
 
+const DRAG_THRESHOLD: f64 = 10.0;
 const DECELERATION_RATE_PER_MS: f64 = 0.998;
 const SPRING_TIME_MS: f64 = 70.0;
 const COAST_STOP_SPEED: f64 = 0.010;
@@ -39,6 +40,7 @@ pub(super) fn move_scroll_tracking_in_viewport(
         position,
         time,
         |start, delta, min| tracked_scroll_offset(start, delta, min, viewport_height),
+        DRAG_THRESHOLD,
         false,
     )
 }
@@ -185,7 +187,7 @@ mod tests {
     #[test]
     fn drag_threshold_and_lift_preserve_taps_and_holds() {
         let start = begin_scroll_tracking(15.0, -500.0, 100.0, 0.0);
-        let tap = move_scroll_tracking_in_viewport(start, 98.0, 5.0, 145.0);
+        let tap = move_scroll_tracking_in_viewport(start, 93.0, 5.0, 145.0);
         assert!(!tap.state.dragging);
         assert_eq!(tap.state.offset, 0.0);
         let began = move_scroll_tracking_in_viewport(tap.state, 90.0, 10.0, 145.0);
