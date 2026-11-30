@@ -773,7 +773,7 @@ impl WebViewRenderer {
                             info.state = TouchSequenceState::Finished;
                         }
                         self.touch_handler.set_handling_touch_move_for_touch_id(
-                            self.touch_handler.current_sequence_id,
+                            sequence_id,
                             touch_id,
                             TouchIdMoveTracking::Remove,
                         );
@@ -837,7 +837,7 @@ impl WebViewRenderer {
                             .take_pending_touch_move_actions(sequence_id),
                     );
                     self.touch_handler.set_handling_touch_move_for_touch_id(
-                        self.touch_handler.current_sequence_id,
+                        sequence_id,
                         touch_id,
                         TouchIdMoveTracking::Remove,
                     );

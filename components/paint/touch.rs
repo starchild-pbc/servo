@@ -481,11 +481,11 @@ impl TouchHandler {
         }
     }
 
-    fn resting_action_for_state(
-        state: TouchSequenceState,
+    fn interrupt_native_scroll(
+        sequence: &mut TouchSequenceInfo,
         now: Instant,
-    ) -> Option<NativeScrollAction> {
-        let (target, offset) = match state {
+    ) -> Option<ScrollZoomEvent> {
+        let (target, offset) = match sequence.state {
             Touching {
                 scroll: Some(scroll),
             }
@@ -498,12 +498,13 @@ impl TouchHandler {
             } => (target, Self::animation_offset(animation, now)),
             _ => return None,
         };
+        sequence.pending_touch_move_actions.clear();
         let min_offset = -(target.maximum_offset.y as f64);
-        Some(Self::native_scroll_action(
+        Some(ScrollZoomEvent::NativeScroll(Self::native_scroll_action(
             target,
             clamp_scroll_offset(offset, min_offset),
             true,
-        ))
+        )))
     }
 
     pub(crate) fn on_touch_down(
@@ -514,9 +515,9 @@ impl TouchHandler {
         scale: f32,
         now: Instant,
     ) -> Option<ScrollZoomEvent> {
-        let interrupted_action = self.try_get_current_touch_sequence().and_then(|sequence| {
-            Self::resting_action_for_state(sequence.state, now).map(ScrollZoomEvent::NativeScroll)
-        });
+        let interrupted_action = self
+            .try_get_current_touch_sequence_mut()
+            .and_then(|sequence| Self::interrupt_native_scroll(sequence, now));
 
         if !self
             .touch_sequence_map
@@ -525,11 +526,11 @@ impl TouchHandler {
                 .get_touch_sequence(self.current_sequence_id)
                 .is_finished()
         {
+            if interrupted_action.is_some() {
+                self.remove_touch_sequence(self.current_sequence_id);
+            }
             self.current_sequence_id.next();
             debug!("Entered new touch sequence: {:?}", self.current_sequence_id);
-            if let Some(sequence) = self.try_get_current_touch_sequence_mut() {
-                sequence.state = Finished;
-            }
             self.observing_frames_for_native_scroll.set(false);
             let active_touch_points = vec![TouchPoint::new(touch_id, point)];
             let scroll = target.map(|target| NativeScrollGesture {
@@ -561,8 +562,6 @@ impl TouchHandler {
             touch_sequence
                 .active_touch_points
                 .push(TouchPoint::new(touch_id, point));
-            let restoration = Self::resting_action_for_state(touch_sequence.state, now)
-                .map(ScrollZoomEvent::NativeScroll);
             match touch_sequence.active_touch_points.len() {
                 2.. => {
                     touch_sequence.state = MultiTouch;
@@ -573,7 +572,6 @@ impl TouchHandler {
             }
             // Multiple fingers prevent a click.
             touch_sequence.prevent_click = true;
-            return restoration;
         }
         interrupted_action
     }
@@ -908,8 +906,6 @@ impl TouchHandler {
         let Some(touch_sequence) = self.try_get_current_touch_sequence_mut() else {
             return None;
         };
-        let restoration = Self::resting_action_for_state(touch_sequence.state, now)
-            .map(ScrollZoomEvent::NativeScroll);
         match touch_sequence
             .active_touch_points
             .iter()
@@ -923,6 +919,7 @@ impl TouchHandler {
                 return None;
             }
         }
+        let restoration = Self::interrupt_native_scroll(touch_sequence, now);
         if touch_sequence.active_touch_points.is_empty() {
             touch_sequence.state = Finished;
         }
@@ -1195,6 +1192,63 @@ mod native_scroll_spring_tests {
             start + Duration::from_millis(200),
         );
         (handler, sequence_id)
+    }
+
+    #[test]
+    fn starting_another_touch_discards_queued_one_finger_scrolls() {
+        install_namespace();
+        let mut handler = TouchHandler::new(WebViewId::new(TEST_PAINTER_ID));
+        let start = Instant::now();
+        let first = TouchId(0);
+        handler.on_touch_down(
+            first,
+            Point2D::new(80.0, 400.0),
+            Some(make_target()),
+            1.0,
+            start,
+        );
+        for (step, y) in [430.0, 500.0, 620.0].into_iter().enumerate() {
+            handler.on_touch_move(
+                first,
+                Point2D::new(80.0, y),
+                1.0,
+                start + Duration::from_millis(16 * (step + 1) as u64),
+            );
+        }
+        let sequence = handler.current_sequence_id;
+        let restored = handler.on_touch_down(
+            TouchId(1),
+            Point2D::new(50.0, 50.0),
+            None,
+            1.0,
+            start + Duration::from_millis(50),
+        );
+        assert!(matches!(
+            restored,
+            Some(ScrollZoomEvent::NativeScroll(action)) if action.finished
+        ));
+        assert!(handler.take_pending_touch_move_actions(sequence).is_empty());
+    }
+
+    #[test]
+    fn interrupted_scroll_does_not_reapply_an_unacknowledged_move() {
+        let (mut handler, interrupted) = overscroll_then_release();
+        let restored = handler.on_touch_down(
+            TouchId(0),
+            Point2D::new(50.0, 50.0),
+            None,
+            1.0,
+            Instant::now(),
+        );
+        assert!(matches!(
+            restored,
+            Some(ScrollZoomEvent::NativeScroll(action)) if action.finished
+        ));
+        assert!(
+            handler
+                .take_pending_touch_move_actions(interrupted)
+                .is_empty()
+        );
     }
 
     #[test]
