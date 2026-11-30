@@ -21,6 +21,8 @@ pub use crate::paint::{Paint, WebRenderDebugOption};
 #[macro_use]
 mod tracing;
 
+#[cfg(any(target_os = "ios", test))]
+mod ios_scroll;
 mod native_scroll;
 mod paint;
 mod painter;

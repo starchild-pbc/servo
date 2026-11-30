@@ -216,6 +216,7 @@ impl WebViewRenderer {
                             pipeline_id: hit_test_result.pipeline_id,
                             external_scroll_id: info.external_id,
                             logical_offset: info.offset,
+                            viewport_height: info.clip_rect.height(),
                             maximum_offset: LayoutVector2D::new(
                                 scrollable_size.width.max(0.0),
                                 scrollable_size.height.max(0.0),
@@ -698,6 +699,7 @@ impl WebViewRenderer {
             point,
             self.device_pixels_per_page_pixel_not_including_pinch_zoom()
                 .get(),
+            event.release_velocity_y_device_px_per_second,
             Instant::now(),
         );
         if let Some(action) = action

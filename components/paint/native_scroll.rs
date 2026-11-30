@@ -99,6 +99,16 @@ pub(crate) fn move_scroll_tracking(
     touch_position: f64,
     time: f64,
 ) -> ScrollMove {
+    move_scroll_tracking_using(state, touch_position, time, tracked_scroll_offset, true)
+}
+
+pub(super) fn move_scroll_tracking_using(
+    state: ScrollTracking,
+    touch_position: f64,
+    time: f64,
+    offset_for_drag: impl FnOnce(f64, f64, f64) -> f64,
+    update_velocity_window: bool,
+) -> ScrollMove {
     if !state.tracking {
         return ScrollMove {
             state,
@@ -125,8 +135,9 @@ pub(crate) fn move_scroll_tracking(
         };
     }
 
-    let offset = tracked_scroll_offset(state.start_offset, touch_delta, state.min_offset);
-    let reset_velocity_window = time - state.start_time > MAX_TRACKING_TIME_MS;
+    let offset = offset_for_drag(state.start_offset, touch_delta, state.min_offset);
+    let reset_velocity_window =
+        update_velocity_window && time - state.start_time > MAX_TRACKING_TIME_MS;
     ScrollMove {
         state: ScrollTracking {
             offset,
@@ -167,7 +178,7 @@ pub(crate) fn end_scroll_tracking(
     let release_state = match touch_position {
         Some(position) if state.dragging && position != state.last_touch_position => {
             move_scroll_tracking(state, position, time).state
-        }
+        },
         _ => state,
     };
     let was_dragging = release_state.dragging;
@@ -183,7 +194,7 @@ pub(crate) fn end_scroll_tracking(
                 release_state.start_time_offset,
                 time - release_state.start_time,
             )
-        }
+        },
         _ => 0.0,
     };
     let deceleration =
@@ -288,6 +299,32 @@ pub(crate) fn ease_snap_progress(elapsed_ms: f64) -> f64 {
         }
     }
     sample((low + high) / 2.0, 0.1, 1.0)
+}
+
+#[cfg(not(target_os = "ios"))]
+pub(super) fn move_scroll_tracking_in_viewport(
+    state: ScrollTracking,
+    position: f64,
+    time: f64,
+    _viewport_height: f64,
+) -> ScrollMove {
+    move_scroll_tracking(state, position, time)
+}
+
+#[cfg(not(target_os = "ios"))]
+pub(super) fn end_scroll_tracking_in_viewport(
+    state: ScrollTracking,
+    time: f64,
+    position: Option<f64>,
+    _viewport_height: f64,
+    _velocity: Option<f64>,
+) -> ScrollRelease {
+    end_scroll_tracking(state, time, position)
+}
+
+#[cfg(not(target_os = "ios"))]
+pub(super) fn advance_scroll(state: ScrollDeceleration, elapsed_ms: f64) -> ScrollDeceleration {
+    step_scroll_deceleration_frames(state, missed_scroll_frame_count(elapsed_ms) + 1)
 }
 
 #[cfg(test)]

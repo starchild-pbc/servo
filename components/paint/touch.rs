@@ -17,10 +17,16 @@ use webrender_api::ExternalScrollId;
 use webrender_api::units::{DevicePixel, DevicePoint, LayoutVector2D};
 
 use self::TouchSequenceState::*;
+#[cfg(target_os = "ios")]
+use crate::ios_scroll as platform_scroll;
+#[cfg(not(target_os = "ios"))]
+use crate::native_scroll as platform_scroll;
 use crate::native_scroll::{
-    SNAP_DURATION_MS, ScrollDeceleration, ScrollTracking, begin_scroll_tracking,
-    clamp_scroll_offset, ease_snap_progress, end_scroll_tracking, missed_scroll_frame_count,
-    move_scroll_tracking, step_scroll_deceleration_frames,
+    ScrollDeceleration, ScrollTracking, begin_scroll_tracking, clamp_scroll_offset,
+};
+use self::platform_scroll::{
+    SNAP_DURATION_MS, advance_scroll, ease_snap_progress, end_scroll_tracking_in_viewport,
+    move_scroll_tracking_in_viewport,
 };
 use crate::paint::RepaintReason;
 use crate::painter::Painter;
@@ -257,6 +263,7 @@ pub(crate) struct NativeScrollTarget {
     pub external_scroll_id: ExternalScrollId,
     pub logical_offset: LayoutVector2D,
     pub maximum_offset: LayoutVector2D,
+    pub viewport_height: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -591,8 +598,7 @@ impl TouchHandler {
         match animation {
             NativeScrollAnimation::Decelerating { state, last_frame } => {
                 let elapsed_ms = now.saturating_duration_since(last_frame).as_secs_f64() * 1000.0;
-                let frame_count = missed_scroll_frame_count(elapsed_ms) + 1;
-                let state = step_scroll_deceleration_frames(state, frame_count);
+                let state = advance_scroll(state, elapsed_ms);
                 if state.decelerating {
                     touch_sequence.state = ScrollingAnimation {
                         target,
@@ -693,10 +699,11 @@ impl TouchHandler {
         let action = match touch_sequence.touch_count() {
             1 => match touch_sequence.state {
                 Panning { mut scroll } => {
-                    let moved = move_scroll_tracking(
+                    let moved = move_scroll_tracking_in_viewport(
                         scroll.tracking,
                         point.y as f64 / scale as f64,
                         event_time,
+                        f64::from(scroll.target.viewport_height),
                     );
                     scroll.tracking = moved.state;
                     touch_sequence.state = Panning { scroll };
@@ -721,10 +728,11 @@ impl TouchHandler {
                     if policy == PanPolicy::NoScroll || policy.pan_delta(delta).y == 0.0 {
                         return None;
                     }
-                    let moved = move_scroll_tracking(
+                    let moved = move_scroll_tracking_in_viewport(
                         scroll.tracking,
                         point.y as f64 / scale as f64,
                         event_time,
+                        f64::from(scroll.target.viewport_height),
                     );
                     scroll.tracking = moved.state;
                     if moved.began_dragging {
@@ -780,6 +788,7 @@ impl TouchHandler {
         touch_id: TouchId,
         point: Point2D<f32, DevicePixel>,
         scale: f32,
+        release_velocity_y: Option<f32>,
         now: Instant,
     ) -> (Option<ScrollZoomEvent>, bool) {
         let Some(touch_sequence) = self.try_get_current_touch_sequence_mut() else {
@@ -810,10 +819,12 @@ impl TouchHandler {
                 None
             }
             Panning { scroll } => {
-                let release = end_scroll_tracking(
+                let release = end_scroll_tracking_in_viewport(
                     scroll.tracking,
                     event_time,
                     Some(point.y as f64 / scale as f64),
+                    f64::from(scroll.target.viewport_height),
+                    release_velocity_y.map(|speed| f64::from(speed) / f64::from(scale) / 1000.0),
                 );
                 let target = scroll.target;
                 let visual_action = ScrollZoomEvent::NativeScroll(Self::native_scroll_action(
@@ -1107,6 +1118,7 @@ mod native_scroll_spring_tests {
             external_scroll_id: ExternalScrollId(1, pipeline_id.into()),
             // The content is taller than the viewport. The list can scroll.
             logical_offset: LayoutVector2D::new(0.0, 0.0),
+            viewport_height: 145.0,
             maximum_offset: LayoutVector2D::new(0.0, 300.0),
         }
     }
@@ -1189,6 +1201,7 @@ mod native_scroll_spring_tests {
             touch_id,
             Point2D::new(100.0, 520.0),
             1.0,
+            None,
             start + Duration::from_millis(200),
         );
         (handler, sequence_id)

@@ -342,6 +342,7 @@ pub struct TouchEvent {
     pub touch_id: TouchId,
     pub point: WebViewPoint,
     pub pointer_type: TouchPointerType,
+    pub release_velocity_y_device_px_per_second: Option<f32>,
     /// cancelable default value is true, once the first move has been processed by script disable it.
     cancelable: bool,
     /// Whether this `touchend` should generate the compatibility mouse events.
@@ -360,6 +361,7 @@ impl TouchEvent {
             touch_id,
             point,
             pointer_type,
+            release_velocity_y_device_px_per_second: None,
             cancelable: true,
             can_synthesize_mouse_events: false,
         }
