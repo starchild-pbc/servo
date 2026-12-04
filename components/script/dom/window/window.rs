@@ -116,6 +116,7 @@ use crate::dom::bindings::codegen::Bindings::AnimationFrameProviderBinding::Fram
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::{
     DocumentMethods, DocumentReadyState, NamedPropertyValue,
 };
+use crate::dom::bindings::codegen::Bindings::ElementBinding::ScrollLogicalPosition;
 use crate::dom::bindings::codegen::Bindings::HTMLIFrameElementBinding::HTMLIFrameElementMethods;
 use crate::dom::bindings::codegen::Bindings::HistoryBinding::History_Binding::HistoryMethods;
 use crate::dom::bindings::codegen::Bindings::ImageBitmapBinding::{
@@ -168,6 +169,7 @@ use crate::dom::html::htmlcollection::{CollectionFilter, HTMLCollection};
 use crate::dom::html::htmliframeelement::HTMLIFrameElement;
 use crate::dom::idbfactory::IDBFactory;
 use crate::dom::inputevent::HitTestResult;
+use crate::dom::iterators::ShadowIncluding;
 use crate::dom::location::Location;
 use crate::dom::medialist::MediaList;
 use crate::dom::mediaquerylist::{MediaQueryList, MediaQueryListMatchState};
@@ -195,7 +197,7 @@ use crate::dom::visualviewport::{VisualViewport, VisualViewportChanges};
 use crate::dom::webgpu::identityhub::IdentityHub;
 use crate::dom::window::layout_image::fetch_image_for_layout;
 use crate::dom::window::screen::Screen;
-use crate::dom::window::scrolling_box::{ScrollingBox, ScrollingBoxSource};
+use crate::dom::window::scrolling_box::{ScrollAxisState, ScrollingBox, ScrollingBoxSource};
 use crate::dom::window::useractivation::UserActivationTimestamp;
 use crate::dom::windowproxy::{WindowProxy, WindowProxyHandler};
 use crate::dom::worklet::Worklet;
@@ -4071,8 +4073,29 @@ impl Window {
         for action_request in actions {
             let target_opaque = action_request.target;
             let target = unsafe { from_untrusted_node_address(target_opaque.into()) };
-            if action_request.action == Action::Click {
-                target.fire_synthetic_pointer_event_not_trusted(cx, atom!("click"));
+            match action_request.action {
+                Action::Click => {
+                    target.fire_synthetic_pointer_event_not_trusted(cx, atom!("click"))
+                },
+                Action::ScrollIntoView => {
+                    if let Some(element) = target
+                        .inclusive_ancestors(ShadowIncluding::Yes)
+                        .find_map(DomRoot::downcast::<Element>)
+                    {
+                        let nearest = ScrollAxisState::new_always_scroll_position(
+                            ScrollLogicalPosition::Nearest,
+                        );
+                        element.scroll_into_view_with_options(
+                            cx,
+                            ScrollBehavior::Instant,
+                            nearest,
+                            nearest,
+                            None,
+                            None,
+                        );
+                    }
+                },
+                _ => {},
             }
         }
     }
